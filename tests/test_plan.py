@@ -33,6 +33,16 @@ class ChunksTest(unittest.TestCase):
     def test_a_small_region_still_weighs_its_fixed_work(self):
         self.assertGreater(plan.weight(self.index.get("liechtenstein")), plan.REGION_OVERHEAD_TILES)
 
+    def test_extract_sizes_weigh_the_regions_and_a_new_region_gets_the_median(self):
+        sizes = {"bayern": 900_000_000, "berlin": 80_000_000, "switzerland": 550_000_000}
+        weights = plan.extract_weights(self.packs, sizes)
+        self.assertEqual(set(weights), {"bayern", "berlin", "liechtenstein", "switzerland"})
+        tiles = lambda region_id: plan.tiles_in_bbox(self.index.get(region_id).bbox, plan.MAX_ZOOM)
+        self.assertEqual(weights["liechtenstein"], 550_000_000 + plan.REGION_OVERHEAD_BYTES
+                         + tiles("liechtenstein") * plan.BYTES_PER_BBOX_TILE)
+        chunks = plan.chunks(self.packs, 2, weights)
+        self.assertEqual(chunks, [["bayern", "berlin"], ["switzerland", "liechtenstein"]])
+
     def test_default_tags(self):
         self.assertEqual(plan.default_tag("2026-12-13", "europe", False), "2026-12-13-europe")
         self.assertEqual(plan.default_tag("2026-12-13", "europe", True), "2026-12-13-europe-test")

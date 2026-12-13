@@ -196,18 +196,33 @@ def poly_text(feature: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+class ExtractUnreachable(ToolError):
+    """Geofabrik's server could not be reached at all for an extract (no answer, not an error answer)."""
+
+
+def _download(url: str, to: Path) -> None:
+    try:
+        tools.download(url, to)
+    except ToolError as error:
+        if error.answered:  # such as 404: the server was reached; this runner is not the problem
+            raise
+        raise ExtractUnreachable(str(error)) from error
+
+
 def fetch_extract(url: str, to: Path, tries: int = 2) -> dict:
     """Downloads a Geofabrik extract and checks it against Geofabrik's MD5 sum; returns its size and SHA-256.
 
     The MD5 sum and the extract are read one after the other. Geofabrik replaces both every day, so
-    a sum that does not match may be the new day's: then both are read once more.
+    a sum that does not match may be the new day's: then both are read once more, and a second
+    mismatch fails the region (PackError). A server that cannot be reached raises
+    ExtractUnreachable; one that answers with an error, ToolError.
     """
     for attempt in range(1, tries + 1):
         md5_file = Path(str(to) + ".md5")
-        tools.download(url + ".md5", md5_file)
+        _download(url + ".md5", md5_file)
         expected = md5_file.read_text(encoding="ascii", errors="replace").split()[0].lower()
         md5_file.unlink()
-        tools.download(url, to)
+        _download(url, to)
         digest_md5, digest_sha = hashlib.md5(), hashlib.sha256()
         with Path(to).open("rb") as file:
             for block in iter(lambda: file.read(1 << 20), b""):
@@ -216,7 +231,7 @@ def fetch_extract(url: str, to: Path, tries: int = 2) -> dict:
         if digest_md5.hexdigest() == expected:
             return {"size": Path(to).stat().st_size, "sha256": digest_sha.hexdigest()}
         if attempt == tries:
-            raise ToolError(f"{url} does not match Geofabrik's MD5 sum, {tries} times")
+            raise PackError(f"{url} does not match Geofabrik's MD5 sum, {tries} times")
         sleep(60)
     raise AssertionError("not reached")
 

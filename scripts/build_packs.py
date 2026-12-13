@@ -24,8 +24,9 @@ disk never holds more than one region. A release that is published, signed, of t
 <out>/packs.json); build_finish.py reads these files.
 
 A region that fails does not stop the others, but the command then ends with an error. When the
-extracts of two regions in a row could not be downloaded at all, the remaining regions are not
-tried: this runner does not reach Geofabrik, and "Re-run failed jobs" gets another one.
+extracts of two regions in a row could not be downloaded at all (no answer from Geofabrik's server,
+not an error answer such as 404), the remaining regions are not tried: this runner does not reach
+Geofabrik, and "Re-run failed jobs" gets another one.
 """
 from __future__ import annotations
 
@@ -44,20 +45,13 @@ from regionpacks import builders, cut, geofabrik, github, planetiler, release, t
 UNREACHABLE_AFTER = 2
 
 
-class Unreachable(Exception):
-    """An extract could not be downloaded at all."""
-
-
 def build_planetiler(region, tool: Path, inputs: Path, out: Path, work: Path) -> tuple[dict, dict]:
     if region.pbf_url is None:
         raise cut.PackError(f"Geofabrik's index names no extract of {region.id}")
     extract = work / f"{cut.file_stem(region.id)}.osm.pbf"
     started = time.time()
     try:
-        try:
-            fetched = planetiler.fetch_extract(region.pbf_url, extract)
-        except tools.ToolError as error:
-            raise Unreachable(str(error)) from error
+        fetched = planetiler.fetch_extract(region.pbf_url, extract)
         fetched.update(url=region.pbf_url, seconds=round(time.time() - started, 1))
         pack = planetiler.build_region(tool, region.feature(), extract, inputs, out, work / "build")
     finally:
@@ -144,7 +138,7 @@ def main() -> None:
                                        replaces=replaces)
                     finally:
                         (out / pack["name"]).unlink()  # also after a failed upload: the disk is small
-        except Unreachable as error:
+        except planetiler.ExtractUnreachable as error:
             unreachable += 1
             failed.append(region.id)
             print(f"::error::{region.id}: the extract could not be downloaded: {error}", flush=True)

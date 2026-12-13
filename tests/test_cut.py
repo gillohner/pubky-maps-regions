@@ -239,6 +239,42 @@ class ToolsTest(unittest.TestCase):
             self.assertIn("in 6 tries", str(raised.exception))
             self.assertEqual(sum(call.args[0] for call in slept.call_args_list), 10 + 20 + 40 + 60 + 60)
 
+    def test_an_error_answer_is_not_tried_again_but_a_server_error_is(self):
+        import http.server
+        import threading
+
+        answers = {"/missing": [404], "/busy": [503, 503, 200]}
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                seen.append(self.path)
+                code = answers[self.path].pop(0) if len(answers[self.path]) > 1 else answers[self.path][0]
+                body = b"ok" if code == 200 else b"no"
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(tools, "sleep") as slept, \
+                mock.patch("builtins.print"):
+            with self.assertRaises(tools.ToolError) as raised:
+                tools.download(base + "/missing", Path(folder) / "a")
+            self.assertTrue(raised.exception.answered)
+            self.assertIn("answered 404", str(raised.exception))
+            self.assertEqual((seen.count("/missing"), slept.call_count), (1, 0))
+            self.assertEqual(tools.download(base + "/busy", Path(folder) / "b").read_bytes(), b"ok")
+            self.assertEqual(seen.count("/busy"), 3)
+            self.assertEqual(slept.call_count, 2)
+
     def test_pins_are_full_checksums_of_release_files(self):
         for name, pin in tools.PINNED.items():
             self.assertRegex(pin["sha256"], r"^[0-9a-f]{64}$", name)

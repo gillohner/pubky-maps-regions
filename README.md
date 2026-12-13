@@ -59,7 +59,8 @@ SHA-256 of the extract they were built from.
 ## Build a region yourself
 
 You need Python 3.12 or newer, Linux on x86-64, and disk for Planetiler's inputs (about 0.9 GB)
-plus about ten times the region's extract. The tools,
+plus about ten times the region's extract (Sweden: a 1.1 GB extract, 6.9 GB of temporary files and
+a 1.7 GB pack). The tools,
 [Planetiler](https://github.com/onthegomap/planetiler) 0.11.2 (its launcher, which brings its own
 Java), [`versatiles`](https://github.com/versatiles-org/versatiles-rs) 5.17.1 and
 [`pmtiles`](https://github.com/protomaps/go-pmtiles) 1.31.2, are downloaded into `work/` and checked
@@ -135,6 +136,7 @@ In the app, add the address of the mirror's `regions.json` to the region servers
 | `data/` | The copy of Geofabrik's index that builds read, and when it was fetched |
 | `tests/` | Unit tests: `python3 -m unittest discover -s tests` (needs `cryptography`); no network |
 | `.github/workflows/build.yml` | Builds a continent's packs into a pre-release, monthly and by hand |
+| `.github/workflows/rerun.yml` | Runs a build's failed jobs again when they only could not reach Geofabrik |
 | `.github/workflows/test.yml` | Runs the tests on every pull request |
 | `docs/` | [The manifest](docs/manifest.md), [the pipeline](docs/pipeline.md), [decisions](docs/decisions.md) |
 

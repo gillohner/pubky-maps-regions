@@ -13,7 +13,7 @@ from .tools import sha256_of
 TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 
 # The line of a release's text that names the builder its packs come from.
-BUILDER_LINE = re.compile(r"(?m)^Builder: ([a-z]+)$")
+BUILDER_LINE = re.compile(r"(?m)^Builder: ([a-z]+)\r?$")
 # Releases made before the line existed were all cut from VersaTiles' planet files.
 OLD_BUILDER = "versatiles"
 

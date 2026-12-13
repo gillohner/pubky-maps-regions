@@ -4,11 +4,12 @@ import unittest
 from pathlib import Path
 
 WORKFLOWS = sorted((Path(__file__).resolve().parent.parent / ".github" / "workflows").glob("*.yml"))
+BY_NAME = {path.stem: path.read_text() for path in WORKFLOWS}
 
 
 class WorkflowRulesTest(unittest.TestCase):
     def test_there_are_the_two_workflows(self):
-        self.assertEqual([path.name for path in WORKFLOWS], ["build.yml", "test.yml"])
+        self.assertEqual([path.name for path in WORKFLOWS], ["build.yml", "rerun.yml", "test.yml"])
 
     def test_actions_are_pinned_by_commit(self):
         for path in WORKFLOWS:
@@ -24,7 +25,11 @@ class WorkflowRulesTest(unittest.TestCase):
             self.assertEqual(text.count("actions/checkout@"), text.count("persist-credentials: false"), path.name)
 
     def test_permissions_are_minimal(self):
-        test, build = (WORKFLOWS[1].read_text(), WORKFLOWS[0].read_text())
+        test, build, again = BY_NAME["test"], BY_NAME["build"], BY_NAME["rerun"]
+        self.assertRegex(again, r"(?m)^permissions: \{\}\n")
+        self.assertIn("    permissions:\n      actions: write # re-runs the failed jobs of the build run\n", again)
+        self.assertNotIn("contents: write", again)
+        self.assertIn("github.event.workflow_run.event != 'pull_request'", again)
         self.assertRegex(test, r"(?m)^permissions:\n  contents: read\n")
         self.assertNotIn("write", test)
         self.assertRegex(build, r"(?m)^permissions: \{\}\n")
@@ -36,7 +41,7 @@ class WorkflowRulesTest(unittest.TestCase):
         self.assertNotIn("secrets.", build)
 
     def test_a_pull_request_runs_only_the_job_that_cannot_write(self):
-        build = WORKFLOWS[0].read_text()
+        build = BY_NAME["build"]
         jobs = dict(re.findall(r"(?m)^  (\w+):\n((?:    .*\n|\n)+)", build.split("\njobs:\n", 1)[1]))
         self.assertEqual(list(jobs), ["rehearsal", "plan", "packs", "finish"])
         self.assertIn("if: github.event_name == 'pull_request'", jobs["rehearsal"])
@@ -58,7 +63,7 @@ class WorkflowRulesTest(unittest.TestCase):
                     self.assertNotIn("${{", line, f"{path.name}: {line.strip()}")
 
     def test_the_build_runs_monthly_and_by_hand_with_its_four_inputs(self):
-        build = WORKFLOWS[0].read_text()
+        build = BY_NAME["build"]
         self.assertRegex(build, r'cron: "\d+ \d+ \d+ \* \*"')
         inputs = re.findall(r"(?m)^      (\w+):\n        description:", build)
         self.assertEqual(inputs, ["continent", "regions", "tag", "builder"])
@@ -66,7 +71,7 @@ class WorkflowRulesTest(unittest.TestCase):
         self.assertIn("BUILDER: ${{ inputs.builder || 'planetiler' }}", build, "the monthly run has no inputs")
 
     def test_planetilers_inputs_are_downloaded_once_and_shared_through_the_runs_cache(self):
-        build = WORKFLOWS[0].read_text()
+        build = BY_NAME["build"]
         keys = re.findall(r"key: (.+)", build)
         self.assertEqual(keys, ["planetiler-inputs-${{ github.run_id }}"] * 3)
         self.assertEqual(build.count("scripts/fetch_inputs.py --out"), 2, "in plan, and in the rehearsal")
@@ -75,10 +80,10 @@ class WorkflowRulesTest(unittest.TestCase):
         self.assertNotIn("fetch_inputs.py", packs, "a packs job never downloads them itself")
         self.assertIn('args+=(--inputs "$RUNNER_TEMP/inputs" --plan plan)', packs)
         self.assertIn("fail-fast: false", build)
-        self.assertIn("--skip-if-current", build)
+        self.assertNotIn("--skip-if-current", build, "the monthly Planetiler build always builds")
 
     def test_builds_of_a_continent_never_run_at_the_same_time(self):
-        build = WORKFLOWS[0].read_text()
+        build = BY_NAME["build"]
         group = re.search(r"(?ms)^concurrency:\n.*?group: >-\n(.*?)\n  cancel-in-progress: false", build).group(1)
         self.assertIn("format('build-{0}', inputs.continent || 'europe')", group)
         self.assertNotIn("inputs.tag", group)

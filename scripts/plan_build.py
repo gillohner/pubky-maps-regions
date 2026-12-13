@@ -52,15 +52,23 @@ def current_sources(work: Path, planet_base: str) -> dict:
 
 
 def newest_build(hub: github.GitHub, root: str, builder: str) -> tuple[str, dict] | None:
-    """(tag, manifest) of the newest dated full build of the root with the builder that has a manifest."""
-    dated = re.compile(r"\d{4}-\d{2}-\d{2}-" + re.escape(plan.default_tag("", root, False, builder).lstrip("-")))
+    """(tag, manifest) of the newest dated full build of the root with the builder that has a manifest.
+
+    A tag counts when it starts with a date and the root (2026-12-13-europe, also with a suffix such
+    as -openmaptiles); test builds, the other builder's releases and manifests of an older shape are
+    left out.
+    """
+    dated = re.compile(r"\d{4}-\d{2}-\d{2}-" + re.escape(root.replace("/", "-")) + r"(-[a-z0-9]+)*")
     candidates = [r for r in hub.recent_releases() if dated.fullmatch(r.get("tag_name", ""))
                   and not release.is_test(r) and release.builder_of(r) == builder]
     for candidate in sorted(candidates, key=lambda r: r["tag_name"], reverse=True):
         for asset in hub.assets(candidate["id"]):
             if asset.get("name") == manifest.UNSIGNED_NAME and asset.get("state") == "uploaded":
                 document = github.fetch(asset["browser_download_url"]).decode("utf-8")
-                return candidate["tag_name"], manifest.parse(document)
+                try:
+                    return candidate["tag_name"], manifest.parse(document)
+                except manifest.ManifestError:
+                    break  # a manifest of an older shape: look at the next release
     return None
 
 
@@ -107,7 +115,19 @@ def main() -> None:
             pmtiles.PmtilesError, OSError, ValueError) as error:
         sys.exit(f"plan_build: {error}")
 
-    chunks = plan.chunks(packs, args.jobs)
+    weights, weighed_by = None, "the tiles of each region's bounding box"
+    if build and args.builder == "planetiler" and args.repo:
+        try:
+            newest = newest_build(github.GitHub(args.repo, github.token_from_environment()), root, args.builder)
+        except (github.GitHubError, manifest.ManifestError, OSError, ValueError) as error:
+            print(f"plan_build: note: no earlier build to weigh the regions by: {error}")
+            newest = None
+        if newest is not None:
+            sizes = {region["id"]: region["extract"]["size"] for region in newest[1]["regions"] if "extract" in region}
+            if sizes:
+                weights = plan.extract_weights(packs, sizes)
+                weighed_by = f"the extract sizes of release {newest[0]}"
+    chunks = plan.chunks(packs, args.jobs, weights)
     document = {
         "root": root,
         "tag": tag,
@@ -130,8 +150,8 @@ def main() -> None:
     if not build:
         print(f"plan_build: nothing to build: {reason}")
         return
-    print(f"plan_build: {root} with {args.builder} into release {tag}: {len(packs)} packs in {len(chunks)} jobs, "
-          f"{len(listed) - len(packs)} headings")
+    print(f"plan_build: {root} with {args.builder} into release {tag}: {len(packs)} packs in {len(chunks)} jobs "
+          f"(split by {weighed_by}), {len(listed) - len(packs)} headings")
     for number, ids in enumerate(chunks, start=1):
         print(f"  job {number}: {len(ids)} regions, first {ids[0]}")
 

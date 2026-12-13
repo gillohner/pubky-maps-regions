@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import tarfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -51,7 +52,13 @@ PINNED = {
 
 
 class ToolError(RuntimeError):
-    """A tool is missing, is another version, or failed."""
+    """A tool is missing, is another version, or failed; a download, too.
+
+    `answered` is True when a server answered a download with an error (such as 404): the server
+    was reached, and trying again does not help.
+    """
+
+    answered = False
 
 
 def sha256_of(path: Path) -> str:
@@ -76,6 +83,16 @@ def download(url: str, to: Path, sha256: str | None = None, tries: int = 6, paus
                 if announced is not None and announced.isdigit() and int(announced) != out.tell():
                     raise OSError(f"the download was cut short at {out.tell()} of {announced} bytes")
             break
+        except urllib.error.HTTPError as error:
+            if error.code in (408, 429) or error.code >= 500:
+                if attempt == tries:
+                    raise ToolError(f"could not download {url} in {tries} tries: {error}") from error
+                print(f"::warning::could not download {url} (try {attempt} of {tries}): {error}", flush=True)
+                sleep(min(pause * 2 ** (attempt - 1), 60.0))
+                continue
+            refused = ToolError(f"{url}: the server answered {error.code} {error.reason}")
+            refused.answered = True
+            raise refused from error
         except (OSError, http.client.HTTPException) as error:
             if attempt == tries:
                 raise ToolError(f"could not download {url} in {tries} tries: {error}") from error

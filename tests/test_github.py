@@ -342,6 +342,8 @@ class CompareTest(unittest.TestCase):
         self.assertIn("OpenStreetMap data of 2026-10-19", old)
         self.assertIn("Land cover: VersaTiles `landcover-vector` built 2026-11-02", old)
         self.assertEqual(release.builder_of({"body": old}), "versatiles")
+        edited = text.replace("\n", "\r\n") + "\r\nA note added in GitHub's form.\r\n"
+        self.assertEqual(release.builder_of({"body": edited}), "planetiler", "text saved from the web form")
 
     def test_digest_field(self):
         self.assertEqual(github.digest_sha256({"digest": "sha256:" + "AB" * 32}), "ab" * 32)

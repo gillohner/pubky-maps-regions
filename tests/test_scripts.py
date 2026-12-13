@@ -111,6 +111,8 @@ class ScriptsTest(unittest.TestCase):
         self.live = support.small_index()
 
         self.unreachable: set[str] = set()
+        self.missing: set[str] = set()
+        self.bad_md5: set[str] = set()
         self.extract_downloads: list[str] = []
 
         def download(url, to, sha256=None, **_):
@@ -118,9 +120,14 @@ class ScriptsTest(unittest.TestCase):
                 region_id = url.split("/")[-1].split(".")[0]
                 if region_id in self.unreachable:
                     raise tools.ToolError(f"could not download {url} in 6 tries: Network is unreachable")
+                if region_id in self.missing:
+                    error = tools.ToolError(f"{url}: the server answered 404 Not Found")
+                    error.answered = True
+                    raise error
                 data = f"osm data of {region_id}".encode()
                 if url.endswith(".md5"):
-                    Path(to).write_text(f"{hashlib.md5(data).hexdigest()}  {region_id}.osm.pbf\n")
+                    digest = "0" * 32 if region_id in self.bad_md5 else hashlib.md5(data).hexdigest()
+                    Path(to).write_text(f"{digest}  {region_id}.osm.pbf\n")
                 else:
                     Path(to).write_bytes(data)
                     self.extract_downloads.append(region_id)
@@ -142,6 +149,7 @@ class ScriptsTest(unittest.TestCase):
             mock.patch.object(geofabrik, "SNAPSHOT_INFO", self.info_file),
             mock.patch.object(github, "GitHub", Hub),
             mock.patch.object(cut, "sleep"),
+            mock.patch.object(planetiler, "sleep"),
         ):
             patch.start()
             self.addCleanup(patch.stop)
@@ -252,6 +260,36 @@ class ScriptsTest(unittest.TestCase):
         with fetch:
             newest = plan_build.newest_build(hub, "europe", "versatiles")
         self.assertEqual(newest[0], "2026-11-02-europe-versatiles")
+
+    def test_a_planetiler_build_splits_its_jobs_by_the_last_builds_extract_sizes(self):
+        hub = Hub(support.REPO)
+        tag = "2026-11-03-europe-openmaptiles"
+        hub.create_release(tag, "abc", release.release_name(tag, False), release.open_body("planetiler"))
+        hub.releases[tag]["assets"]["regions.unsigned.json"] = {
+            "name": "regions.unsigned.json", "state": "uploaded", "browser_download_url": "https://x/last.json"}
+        last = support.built_manifest()
+        sizes = {"bayern": 900_000_000, "berlin": 80_000_000, "liechtenstein": 3_500_000, "switzerland": 550_000_000}
+        for region in last["regions"]:
+            if region["id"] in sizes:
+                region["extract"]["size"] = sizes[region["id"]]
+        with mock.patch.object(github, "fetch", lambda url, **_: manifest.serialize(last).encode()):
+            code, printed = self.plan("--jobs", "2")
+        self.assertEqual(code, 0, printed)
+        self.assertIn(f"split by the extract sizes of release {tag}", printed)
+        chunks = json.loads((self.root / "plan" / "plan.json").read_text())["chunks"]
+        self.assertEqual(sorted(map(sorted, chunks)), [["bayern"], ["berlin", "liechtenstein", "switzerland"]])
+
+    def test_without_an_earlier_build_jobs_are_split_by_bounding_boxes(self):
+        older = "2026-12-13-europe"  # the VersaTiles release of the older manifest shape, without a builder line
+        hub = Hub(support.REPO)
+        hub.create_release(older, "abc", release.release_name(older, False), "Region packs")
+        hub.releases[older]["assets"]["regions.unsigned.json"] = {
+            "name": "regions.unsigned.json", "state": "uploaded", "browser_download_url": "https://x/old.json"}
+        with mock.patch.object(github, "fetch", lambda url, **_: b'{"format": 1, "sources": {"osm-vector": {}}}'):
+            code, printed = self.plan("--jobs", "2")
+            self.assertEqual(code, 0, printed)
+            self.assertIn("split by the tiles of each region's bounding box", printed)
+            self.assertIsNone(plan_build.newest_build(hub, "europe", "versatiles"), "an older shape is left out")
 
     def test_the_scheduled_build_runs_when_there_is_no_build_yet(self):
         self.plan("--skip-if-current", "--builder", "versatiles")
@@ -571,6 +609,31 @@ class ScriptsTest(unittest.TestCase):
                                    self.root / "plan" / "index-v1.json", "--upload", "--tag", self.outputs()["tag"])
         self.assertIn("1 of 3 regions failed: bayern", str(code))
         self.assertEqual(self.extract_downloads, ["berlin", "switzerland"])
+
+    def test_only_regions_in_a_row_without_an_answer_stop_the_job(self):
+        """A 404, an MD5 mismatch or a failed build is the region's problem, not the runner's."""
+        self.plan()
+        run(open_release, "--tag", self.outputs()["tag"], "--target", "abc")
+        self.unreachable = {"bayern", "liechtenstein"}
+        self.missing = {"berlin"}
+        code, printed = self.packs("--regions", "bayern,berlin,liechtenstein,switzerland", "--index",
+                                   self.root / "plan" / "index-v1.json", "--upload", "--tag", self.outputs()["tag"])
+        self.assertIn("3 of 4 regions failed: bayern, berlin, liechtenstein", str(code))
+        self.assertIn("::error::berlin: ", printed)
+        self.assertIn("answered 404", printed)
+        self.assertNotIn("not tried", printed)
+        self.assertEqual(self.extract_downloads, ["switzerland"])
+
+    def test_an_extract_that_keeps_failing_its_md5_check_fails_only_its_region(self):
+        self.plan()
+        run(open_release, "--tag", self.outputs()["tag"], "--target", "abc")
+        self.bad_md5 = {"bayern", "berlin"}
+        code, printed = self.packs("--regions", "bayern,berlin,switzerland", "--index",
+                                   self.root / "plan" / "index-v1.json", "--upload", "--tag", self.outputs()["tag"])
+        self.assertIn("2 of 3 regions failed: bayern, berlin", str(code))
+        self.assertIn("does not match Geofabrik's MD5 sum, 2 times", printed)
+        self.assertNotIn("not tried", printed)
+        self.assertEqual(sorted(json.loads((self.root / "out" / "packs.json").read_text())["regions"]), ["switzerland"])
 
     def test_inputs_that_are_not_the_plans_stop_the_job_before_any_region(self):
         plan = self.build("--regions", "liechtenstein", upload=False)

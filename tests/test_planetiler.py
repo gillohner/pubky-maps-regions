@@ -86,7 +86,7 @@ class ExtractTest(unittest.TestCase):
 
     def test_a_sum_of_another_day_is_read_again_once_then_refused(self):
         self.md5("0" * 32)
-        with self.assertRaises(tools.ToolError) as raised:
+        with self.assertRaises(cut.PackError) as raised:
             planetiler.fetch_extract(self.source.as_uri(), self.root / "copy.osm.pbf")
         self.assertIn("does not match Geofabrik's MD5 sum, 2 times", str(raised.exception))
         self.assertEqual([call.args[0] for call in self.slept.call_args_list], [60])
@@ -103,6 +103,24 @@ class ExtractTest(unittest.TestCase):
         with mock.patch.object(tools, "download", new_day):
             facts = planetiler.fetch_extract(self.source.as_uri(), self.root / "copy.osm.pbf")
         self.assertEqual((facts["size"], len(calls)), (8, 4))
+
+
+    def test_a_server_that_cannot_be_reached_and_one_that_answers_404_are_told_apart(self):
+        def unreachable(url, to, sha256=None, **_):
+            raise tools.ToolError(f"could not download {url} in 6 tries: [Errno 101] Network is unreachable")
+
+        def missing(url, to, sha256=None, **_):
+            error = tools.ToolError(f"{url}: the server answered 404 Not Found")
+            error.answered = True
+            raise error
+
+        with mock.patch.object(tools, "download", unreachable):
+            with self.assertRaises(planetiler.ExtractUnreachable):
+                planetiler.fetch_extract("https://download.example/x.osm.pbf", self.root / "x.osm.pbf")
+        with mock.patch.object(tools, "download", missing):
+            with self.assertRaises(tools.ToolError) as raised:
+                planetiler.fetch_extract("https://download.example/x.osm.pbf", self.root / "x.osm.pbf")
+        self.assertNotIsInstance(raised.exception, planetiler.ExtractUnreachable)
 
 
 class InputsTest(unittest.TestCase):

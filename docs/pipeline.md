@@ -34,14 +34,17 @@ The workflow [`build.yml`](../.github/workflows/build.yml) has three kinds of jo
 
 1. **plan** (`scripts/plan_build.py`, `scripts/open_release.py`)
    - Takes the repository's copy of Geofabrik's index (`data/geofabrik-index-v1.json`). Every job
-     uses this copy, and no job needs Geofabrik's server. The job also compares the copy with the
+     uses this copy, so planning needs no answer from Geofabrik's server (the packs jobs of the
+     Planetiler builder do: they download the extracts). The job also compares the copy with the
      live index and prints a warning when they differ (see
      [Refresh the region list](#refresh-the-region-list)).
    - Picks the regions: every region under the continent that has no parts gets a pack. A region
      with parts is a heading. Geofabrik's overlapping extras ("special" regions such as the Alps)
      are left out.
-   - Splits the regions over 16 lists of about the same work, estimated from the number of tiles
-     in each region's bounding box.
+   - Splits the regions over 16 lists of about the same work. With Planetiler, when an earlier full
+     build exists, a region's work is the size of its extract in that build's manifest (plus its
+     bounding box's tiles, for regions of mostly sea); otherwise, and with VersaTiles, the number
+     of tiles in its bounding box.
    - Opens the release as a pre-release. A release that is published, has a `regions.json`, is of
      the other kind (test or full) or holds the other builder's packs is refused: a build never
      changes files the app may use. A test build's release is named "Test build".
@@ -84,9 +87,13 @@ million tiles of mostly open sea.
 
 - **An extract cannot be downloaded:** each download is tried for about three minutes. Some of
   GitHub's runners cannot reach Geofabrik's server at all; when the extracts of two regions in a
-  row could not be downloaded, the job does not try the rest of its list, and fails. Choose
-  "Re-run failed jobs": the job gets another runner. The pipeline never tries to get around a
-  server that refuses it.
+  row could not be downloaded, the job does not try the rest of its list, and fails. When a build's
+  only failures are of this kind, the workflow [`rerun.yml`](../.github/workflows/rerun.yml) runs
+  its failed jobs again on other runners, up to the run's third attempt
+  (`scripts/rerun_unreachable.py`); after that, or for any other failure, choose "Re-run failed
+  jobs" yourself. An error answer such as 404, or an extract that fails its MD5 check twice, fails
+  only its region and is never re-run by itself. The pipeline never tries to get around a server
+  that refuses it.
 - **A range request fails:** `versatiles` tries it again by itself, up to 32 times. A cut that still
   broke off is tried again, three times in all, one and two minutes apart.
 - **An upload fails:** it is tried again, replacing a half-uploaded file. A rate limit is waited

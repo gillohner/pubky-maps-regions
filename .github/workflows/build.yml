@@ -19,7 +19,8 @@ name: build
 # published. Until then the release stays a pre-release.
 #
 # Runs on the 3rd of each month with the planetiler builder, and by hand. A run by hand with
-# `regions` is a test build of only those regions.
+# `regions` is a test build of only those regions. A run whose packs jobs failed only because
+# their runner could not reach Geofabrik is run again by rerun.yml.
 #
 # On a pull request that changes the pipeline, only `rehearsal` runs: it builds one small region
 # with each builder and writes the manifests on the runner, with a read-only token and no release.
@@ -117,7 +118,6 @@ jobs:
         id: plan
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          EVENT: ${{ github.event_name }}
           CONTINENT: ${{ inputs.continent || 'europe' }}
           REGIONS: ${{ inputs.regions }}
           TAG: ${{ inputs.tag }}
@@ -125,7 +125,6 @@ jobs:
         run: |
           args=(--out plan --work "$RUNNER_TEMP/work" --root "$CONTINENT" --regions "$REGIONS" --tag "$TAG" --jobs "$JOBS"
                 --builder "$BUILDER")
-          if [ "$EVENT" = schedule ]; then args+=(--skip-if-current); fi
           python3 -I scripts/plan_build.py "${args[@]}"
       # Planetiler's inputs, once per run: every packs job restores them from this cache.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -173,7 +172,8 @@ jobs:
     needs: plan
     if: needs.plan.outputs.build == 'true'
     runs-on: ubuntu-24.04
-    # A job may run six hours. The largest list of Europe takes well under one.
+    # A job may run six hours. With Planetiler most of a job is downloading extracts, which Geofabrik
+    # serves at about 0.7 MB/s to a runner: Sweden alone (1.1 GB) takes 34 minutes.
     timeout-minutes: 350
     permissions:
       contents: write # uploads the packs to the pre-release

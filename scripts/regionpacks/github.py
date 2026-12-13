@@ -42,11 +42,17 @@ def token_from_environment() -> str | None:
     return os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or None
 
 
-def urllib_transport(method: str, url: str, headers: dict, body, timeout: float):
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def urllib_transport(method: str, url: str, headers: dict, body, timeout: float, follow_redirects: bool = True):
     """One HTTP request: (status, headers with lower-case names, body). Errors with a status are answers."""
     request = urllib.request.Request(url, data=body, method=method, headers=headers)
+    opener = urllib.request.build_opener() if follow_redirects else urllib.request.build_opener(_NoRedirect)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with opener.open(request, timeout=timeout) as response:
             return response.status, {k.lower(): v for k, v in response.headers.items()}, response.read()
     except urllib.error.HTTPError as error:
         with error:
@@ -171,6 +177,24 @@ class GitHub:
 
     def delete_asset(self, asset_id: int) -> None:
         self.request("DELETE", f"{API}/repos/{self.repo}/releases/assets/{asset_id}", expect=(204, 404))
+
+    # Runs of a workflow
+
+    def run_jobs(self, run_id: int) -> list[dict]:
+        """The jobs of a run's latest attempt."""
+        _, answer = self.request("GET", f"{API}/repos/{self.repo}/actions/runs/{run_id}/jobs?per_page=100")
+        return answer["jobs"]
+
+    def job_log(self, job_id: int) -> str:
+        """A job's log. GitHub answers with a redirect to a signed address, which gets no token."""
+        url = f"{API}/repos/{self.repo}/actions/jobs/{job_id}/logs"
+        status, headers, _ = self._transport("GET", url, self._headers(), None, 120, follow_redirects=False)
+        if status != 302 or "location" not in headers:
+            raise GitHubError(f"GET {url}: HTTP {status}, no log address", status)
+        return fetch(headers["location"], limit=256 << 20).decode("utf-8", errors="replace")
+
+    def rerun_failed_jobs(self, run_id: int) -> None:
+        self.request("POST", f"{API}/repos/{self.repo}/actions/runs/{run_id}/rerun-failed-jobs", expect=(201,))
 
     def delete_named(self, release_id: int, name: str) -> None:
         """Deletes the release's file of this name, if there is one."""
