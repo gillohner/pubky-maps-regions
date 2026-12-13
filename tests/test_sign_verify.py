@@ -113,7 +113,7 @@ class SignVerifyTest(unittest.TestCase):
         self.key.public_key().verify(base64.b64decode(outer["signature"]), self.release.raw)
         self.assertIn(f"gh release upload {support.TAG} {self.out} -R {support.REPO}", printed)
         self.assertIn("--prerelease=false --latest", printed)
-        self.assertIn("4 regions, 11 files", printed)
+        self.assertIn("4 regions, 7 files", printed)
 
         code, printed = run(verify_manifest, self.out, "--public-key", self.public_file)
         self.assertEqual(code, 0, printed)
@@ -239,7 +239,7 @@ class SignVerifyTest(unittest.TestCase):
         code, printed = self.sign(release=bare)
         self.assertEqual(code, 0, printed)
         self.assertEqual(sorted(bare.hashed), sorted(entry["url"] for entry in entries))
-        self.assertIn("11 files had no SHA-256 from GitHub and were downloaded and hashed", printed)
+        self.assertIn("7 files had no SHA-256 from GitHub and were downloaded and hashed", printed)
         self.out.unlink()
         bare.by_url[entries[4]["url"]] = (entries[4]["size"], "f" * 64)
         code, printed = self.sign(release=bare)
@@ -297,7 +297,7 @@ class VerifyTest(unittest.TestCase):
         code, printed = run(verify_manifest, self.unsigned, "--unsigned")
         self.assertEqual(code, 0, printed)
         self.assertIn("the format is right", printed)
-        self.assertIn("1 regions and 1 headings, 5 files", printed)
+        self.assertIn("1 regions and 1 headings, 4 files", printed)
 
     def test_a_broken_unsigned_manifest_fails(self):
         broken = dict(self.document, format=2)
@@ -328,9 +328,9 @@ class VerifyTest(unittest.TestCase):
         self.unsigned.write_text(manifest.serialize(document))
         code, printed = run(verify_manifest, self.unsigned, "--unsigned", "--files", mirror, "--all-files")
         self.assertEqual(code, 0, printed)
-        self.assertIn("5 files in", printed)
+        self.assertIn("4 files in", printed)
 
-        (mirror / "liechtenstein.osm-vector.pmtiles").write_bytes(b"x" * len(document["regions"][1]["files"]["tiles"]["url"]))
+        (mirror / "liechtenstein.openmaptiles.pmtiles").write_bytes(b"x" * len(document["regions"][1]["files"]["tiles"]["url"]))
         (mirror / "world.osm-vector.pmtiles").write_bytes(b"short")
         (mirror / "boundaries-europe.geojson.gz").unlink()
         code, printed = run(verify_manifest, self.unsigned, "--unsigned", "--files", mirror)

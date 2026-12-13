@@ -1,6 +1,7 @@
 """Runs the build's scripts from end to end with stand-ins for the two tools and for GitHub."""
 import contextlib
 import gzip
+import hashlib
 import importlib
 import io
 import json
@@ -12,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 import support
-from regionpacks import cut, geofabrik, github, manifest, tools
+from regionpacks import cut, geofabrik, github, manifest, planetiler, release, tools
 
 REAL_SNAPSHOT, REAL_INFO = geofabrik.SNAPSHOT, geofabrik.SNAPSHOT_INFO
 list_regions = importlib.import_module("list_regions")
@@ -98,6 +99,8 @@ class ScriptsTest(unittest.TestCase):
         self.addCleanup(self.folder.cleanup)
         self.root = Path(self.folder.name)
         versatiles, pmtiles = support.fake_tools(self.root)
+        fake_planetiler = support.fake_planetiler(self.root)
+        self.inputs, pins, inputs_facts = support.fake_inputs(self.root / "inputs")
         self.index_file = self.root / "source-index.json"
         self.index_file.write_text(json.dumps(support.small_index()), encoding="utf-8")
         Hub.reset()
@@ -107,17 +110,33 @@ class ScriptsTest(unittest.TestCase):
                                               "sha256": tools.sha256_of(self.index_file)}))
         self.live = support.small_index()
 
+        self.unreachable: set[str] = set()
+        self.extract_downloads: list[str] = []
+
         def download(url, to, sha256=None, **_):
+            if url.startswith("https://example.org/"):  # an extract of the small index, or its MD5 sum
+                region_id = url.split("/")[-1].split(".")[0]
+                if region_id in self.unreachable:
+                    raise tools.ToolError(f"could not download {url} in 6 tries: Network is unreachable")
+                data = f"osm data of {region_id}".encode()
+                if url.endswith(".md5"):
+                    Path(to).write_text(f"{hashlib.md5(data).hexdigest()}  {region_id}.osm.pbf\n")
+                else:
+                    Path(to).write_bytes(data)
+                    self.extract_downloads.append(region_id)
+                return Path(to)
             assert url == geofabrik.INDEX_URL, url
             if self.live is None:
                 raise tools.ToolError(f"could not download {url} in 2 tries: Network is unreachable")
-            Path(to).write_text(json.dumps(self.live), encoding="utf-8")
+            Path(to).write_text(self.live if isinstance(self.live, str) else json.dumps(self.live), encoding="utf-8")
             return Path(to)
 
         self.output = self.root / "github-output"
         for patch in (
             mock.patch.dict(os.environ, {"VERSATILES": str(versatiles), "PMTILES": str(pmtiles),
+                                         "PLANETILER": str(fake_planetiler), "GITHUB_TOKEN": "ghs_job-token",
                                          "GITHUB_OUTPUT": str(self.output), "GITHUB_REPOSITORY": support.REPO}),
+            mock.patch.object(planetiler, "NATURAL_EARTH", tuple(pins)),
             mock.patch.object(tools, "download", download),
             mock.patch.object(geofabrik, "SNAPSHOT", self.index_file),
             mock.patch.object(geofabrik, "SNAPSHOT_INFO", self.info_file),
@@ -127,6 +146,21 @@ class ScriptsTest(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         os.environ.pop("GITHUB_STEP_SUMMARY", None)
+        inputs_facts["natural-earth"] = {"version": "5.1.2", "files": len(pins), "sha256": planetiler._natural_earth_digest()}
+        (self.inputs / "inputs.json").write_text(json.dumps(inputs_facts))
+
+    def packs(self, *args, builder="planetiler"):
+        """Runs build_packs.py; with the planetiler builder, with the test's inputs."""
+        extra = ["--builder", builder]
+        if builder == "planetiler":
+            extra += ["--inputs", self.inputs]
+            if (self.root / "plan" / "inputs.json").exists():
+                extra += ["--plan", self.root / "plan"]
+        return run(build_packs, *args, "--out", self.root / "out", "--work", self.root / "work", *extra)
+
+    def finish(self, *args):
+        return run(build_finish, "--plan", self.root / "plan", "--facts", self.root / "facts", "--out",
+                   self.root / "out", "--work", self.root / "work", *args)
 
     def outputs(self) -> dict:
         return dict(line.split("=", 1) for line in self.output.read_text().splitlines())
@@ -185,30 +219,52 @@ class ScriptsTest(unittest.TestCase):
         code, _ = self.plan("--root", "germany")
         self.assertIn("germany is a part of europe", str(code))
 
-    def test_the_scheduled_build_is_skipped_when_the_planet_did_not_change(self):
-        document = support.built_manifest()
-        raw = manifest.serialize(document).encode()
+    def scheduled_versatiles_releases(self, document):
         hub = Hub(support.REPO)
-        for tag in ("2026-11-02-europe", "2026-12-13-europe-test", "2026-10-01-europe"):
-            hub.create_release(tag, "abc", tag, "")
-        hub.releases["2026-11-02-europe"]["assets"]["regions.unsigned.json"] = {
-            "name": "regions.unsigned.json", "state": "uploaded", "browser_download_url": "https://x/regions.unsigned.json"}
-        with mock.patch.object(github, "fetch", lambda url, **_: raw):
-            code, printed = self.plan("--skip-if-current")
+        for tag, test in (("2026-11-02-europe-versatiles", False), ("2027-01-02-europe-versatiles", True),
+                          ("2026-10-01-europe-versatiles", False), ("2026-12-01-europe", False)):
+            hub.create_release(tag, "abc", release.release_name(tag, test), release.open_body("versatiles"))
+        for tag in ("2026-11-02-europe-versatiles", "2027-01-02-europe-versatiles"):
+            hub.releases[tag]["assets"]["regions.unsigned.json"] = {
+                "name": "regions.unsigned.json", "state": "uploaded", "browser_download_url": f"https://x/{tag}.json"}
+        raw = {"value": manifest.serialize(document).encode()}
+        return raw, mock.patch.object(github, "fetch", lambda url, **_: raw["value"] if "2026-11-02" in url else b"{}")
+
+    def test_the_scheduled_versatiles_build_is_skipped_when_the_planet_did_not_change(self):
+        raw, fetch = self.scheduled_versatiles_releases(support.built_manifest(builder="versatiles"))
+        with fetch:
+            code, printed = self.plan("--skip-if-current", "--builder", "versatiles")
             self.assertEqual(code, 0, printed)
             self.assertEqual(self.outputs()["build"], "false")
-            self.assertIn("release 2026-11-02-europe already holds the planet builds", printed)
+            self.assertIn("release 2026-11-02-europe-versatiles already holds the planet builds", printed)
 
-            older = json.loads(raw)
-            older["sources"]["osm-vector"]["release"] = "2026-06-08"
-            raw = manifest.serialize(older).encode()
+            older = support.built_manifest(builder="versatiles")
+            older["sources"]["tiles"]["release"] = "2026-06-08"
+            raw["value"] = manifest.serialize(older).encode()
             self.output.unlink()
-            code, printed = self.plan("--skip-if-current")
+            code, printed = self.plan("--skip-if-current", "--builder", "versatiles")
             self.assertEqual(self.outputs()["build"], "true", printed)
 
+    def test_a_test_build_never_counts_as_the_newest_build(self):
+        """A test build given a dated tag (here 2027-01-02) must not make the monthly run skip."""
+        hub = Hub(support.REPO)
+        raw, fetch = self.scheduled_versatiles_releases(support.built_manifest(builder="versatiles"))
+        with fetch:
+            newest = plan_build.newest_build(hub, "europe", "versatiles")
+        self.assertEqual(newest[0], "2026-11-02-europe-versatiles")
+
     def test_the_scheduled_build_runs_when_there_is_no_build_yet(self):
-        self.plan("--skip-if-current")
+        self.plan("--skip-if-current", "--builder", "versatiles")
         self.assertEqual(self.outputs()["build"], "true")
+
+    def test_a_scheduled_planetiler_build_always_builds(self):
+        """Geofabrik's extracts are new every day; the planet files' build does not matter."""
+        raw, fetch = self.scheduled_versatiles_releases(support.built_manifest(builder="versatiles"))
+        with fetch:
+            code, printed = self.plan("--skip-if-current")
+        self.assertEqual((code, self.outputs()["build"], self.outputs()["builder"]), (0, "true", "planetiler"), printed)
+        self.assertNotIn("versatiles", " ".join(self.root.joinpath("calls").read_text().split()) if
+                         self.root.joinpath("calls").exists() else "", "no planet file was read")
 
     def test_the_plan_reads_the_repositorys_copy_and_never_the_server(self):
         self.live = None
@@ -275,6 +331,13 @@ class ScriptsTest(unittest.TestCase):
         code, _ = run(update_index)
         self.assertIn("cannot be used", str(code))
         self.assertEqual(self.index_file.read_bytes(), before)
+        code, printed = run(update_index, "--check")
+        self.assertEqual(code, 0, "in a build it is only a notice")
+        self.assertIn("::warning::update_index: the live index cannot be used, nothing compared", printed)
+        self.live = "<html>Down for maintenance</html>"
+        code, printed = run(update_index, "--check")
+        self.assertEqual(code, 0)
+        self.assertIn("cannot be used", printed)
 
     def test_the_repository_has_a_copy_that_matches_its_info(self):
         for patch in (mock.patch.object(geofabrik, "SNAPSHOT", REAL_SNAPSHOT), mock.patch.object(geofabrik, "SNAPSHOT_INFO", REAL_INFO)):
@@ -292,17 +355,20 @@ class ScriptsTest(unittest.TestCase):
 
     # open_release, build_packs, build_finish
 
-    def build(self, *plan_args, upload=True):
-        self.plan(*plan_args)
+    def build(self, *plan_args, upload=True, builder="planetiler"):
+        self.plan(*plan_args, "--builder", builder)
         plan = json.loads((self.root / "plan" / "plan.json").read_text())
         tag = plan["tag"]
+        test = ["--test"] if plan["test"] else []
+        if builder == "planetiler":
+            (self.root / "plan" / "inputs.json").write_bytes((self.inputs / "inputs.json").read_bytes())
         if upload:
-            code, printed = run(open_release, "--tag", tag, "--target", "abc123", *(["--test"] if plan["test"] else []))
+            code, printed = run(open_release, "--tag", tag, "--target", "abc123", "--builder", builder, *test)
             self.assertEqual(code, 0, printed)
         for number, ids in enumerate(plan["chunks"], start=1):
-            args = ["--regions", ",".join(ids), "--index", self.root / "plan" / "index-v1.json", "--out", self.root / "out",
-                    "--work", self.root / "work", "--facts", self.root / "facts" / f"packs-{number}.json"]
-            code, printed = run(build_packs, *args, *(["--upload", "--tag", tag] if upload else []))
+            args = ["--regions", ",".join(ids), "--index", self.root / "plan" / "index-v1.json",
+                    "--facts", self.root / "facts" / f"packs-{number}.json"]
+            code, printed = self.packs(*args, *(["--upload", "--tag", tag, *test] if upload else []), builder=builder)
             self.assertEqual(code, 0, printed)
         return plan
 
@@ -310,17 +376,20 @@ class ScriptsTest(unittest.TestCase):
         plan = self.build("--jobs", "2")
         tag = plan["tag"]
         self.assertEqual(list((self.root / "out").iterdir()), [], "each pack is deleted once it is uploaded")
-        self.assertEqual(len(Hub.uploads), 8)
-        code, printed = run(build_finish, "--plan", self.root / "plan", "--facts", self.root / "facts", "--out",
-                            self.root / "out", "--work", self.root / "work", "--upload")
+        self.assertEqual(sorted(p.name for p in (self.root / "work").glob("*.osm.pbf")), [], "and each extract")
+        self.assertEqual(sorted(Hub.uploads), ["bayern.openmaptiles.pmtiles", "berlin.openmaptiles.pmtiles",
+                                               "liechtenstein.openmaptiles.pmtiles", "switzerland.openmaptiles.pmtiles"])
+        self.assertEqual(sorted(self.extract_downloads), ["bayern", "berlin", "liechtenstein", "switzerland"])
+        code, printed = self.finish("--upload")
         self.assertEqual(code, 0, printed)
         self.assertIn("matches its manifest and is ready to be signed", printed)
-        self.assertEqual(Hub.uploads[8:], ["world.osm-vector.pmtiles", "world.landcover-vector.pmtiles",
+        self.assertEqual(Hub.uploads[4:], ["world.osm-vector.pmtiles", "world.landcover-vector.pmtiles",
                                            "boundaries-europe.geojson.gz", "regions.unsigned.json"])
-        release = Hub.releases[tag]
-        self.assertTrue(release["prerelease"])
-        self.assertEqual(release["name"], f"Region packs {tag}")
-        self.assertIn("4 regions, 11 files", release["body"])
+        published = Hub.releases[tag]
+        self.assertTrue(published["prerelease"])
+        self.assertEqual(published["name"], f"Region packs {tag}")
+        self.assertIn("4 regions, 7 files", published["body"])
+        self.assertEqual(release.builder_of(published), "planetiler")
 
         unsigned = self.root / "out" / "regions.unsigned.json"
         code, printed = run(verify_manifest, unsigned, "--unsigned", "--release", tag, "--repo", support.REPO)
@@ -330,6 +399,13 @@ class ScriptsTest(unittest.TestCase):
         self.assertTrue(all(entry["url"].startswith(f"https://github.com/{support.REPO}/releases/download/{tag}/")
                             for _, entry in manifest.files_of(document)))
         self.assertEqual(document["sources"]["boundaries"]["release"], "2026-12-01", "the day the copy was fetched")
+        self.assertEqual(document["sources"]["tiles"]["schema"], "openmaptiles@3.16.0")
+        self.assertEqual(document["sources"]["tiles"]["inputs"]["water-polygons"]["sha256"],
+                         json.loads((self.inputs / "inputs.json").read_text())["water-polygons"]["sha256"])
+        swiss = next(r for r in document["regions"] if r["id"] == "switzerland")
+        data = b"osm data of switzerland"
+        self.assertEqual(swiss["extract"], {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+        self.assertEqual(swiss["data"], "2026-12-12T21:21:21Z")
 
         edges = json.loads(gzip.decompress((self.root / "out" / "boundaries-europe.geojson.gz").read_bytes()))
         self.assertEqual([f["id"] for f in edges["features"]], plan["regions"])
@@ -345,26 +421,55 @@ class ScriptsTest(unittest.TestCase):
     def test_a_job_that_runs_again_replaces_its_files(self):
         plan = self.build("--jobs", "1")
         first = {name: asset["id"] for name, asset in Hub.releases[plan["tag"]]["assets"].items()}
-        code, printed = run(build_packs, "--regions", "berlin,bayern", "--index", self.root / "plan" / "index-v1.json",
-                            "--out", self.root / "out", "--work", self.root / "work", "--upload", "--tag", plan["tag"])
+        code, printed = self.packs("--regions", "berlin,bayern", "--index", self.root / "plan" / "index-v1.json",
+                                   "--upload", "--tag", plan["tag"])
         self.assertEqual(code, 0, printed)
-        self.assertEqual(sorted(Hub.deleted), ["bayern.landcover-vector.pmtiles", "bayern.osm-vector.pmtiles",
-                                               "berlin.landcover-vector.pmtiles", "berlin.osm-vector.pmtiles"])
+        self.assertEqual(sorted(Hub.deleted), ["bayern.openmaptiles.pmtiles", "berlin.openmaptiles.pmtiles"])
         now = {name: asset["id"] for name, asset in Hub.releases[plan["tag"]]["assets"].items()}
         self.assertEqual(sorted(now), sorted(first))
-        self.assertNotEqual(now["berlin.osm-vector.pmtiles"], first["berlin.osm-vector.pmtiles"])
-        self.assertEqual(now["switzerland.osm-vector.pmtiles"], first["switzerland.osm-vector.pmtiles"])
+        self.assertNotEqual(now["berlin.openmaptiles.pmtiles"], first["berlin.openmaptiles.pmtiles"])
+        self.assertEqual(now["switzerland.openmaptiles.pmtiles"], first["switzerland.openmaptiles.pmtiles"])
 
     def test_a_local_build_keeps_its_files_and_uploads_nothing(self):
         self.build("--regions", "liechtenstein", upload=False)
-        code, printed = run(build_finish, "--plan", self.root / "plan", "--facts", self.root / "facts", "--out",
-                            self.root / "out", "--work", self.root / "work")
+        code, printed = self.finish()
         self.assertEqual(code, 0, printed)
         self.assertEqual(Hub.uploads, [])
         code, printed = run(verify_manifest, self.root / "out" / "regions.unsigned.json", "--unsigned", "--files",
                             self.root / "out", "--all-files")
         self.assertEqual(code, 0, printed)
-        self.assertIn("5 files in", printed)
+        self.assertIn("4 files in", printed)
+
+    def test_the_versatiles_builder_is_still_there_behind_its_flag(self):
+        plan = self.build("--jobs", "2", builder="versatiles")
+        self.assertTrue(plan["tag"].endswith("-europe-versatiles"))
+        self.assertEqual(plan["builder"], "versatiles")
+        self.assertEqual(len(Hub.uploads), 8)
+        self.assertEqual(self.extract_downloads, [], "no extract is downloaded")
+        code, printed = self.finish("--upload")
+        self.assertEqual(code, 0, printed)
+        document = json.loads((self.root / "out" / "regions.unsigned.json").read_text())
+        self.assertEqual(document["sources"]["tiles"]["schema"], "shortbread@1.1")
+        self.assertEqual(release.builder_of(Hub.releases[plan["tag"]]), "versatiles")
+        self.assertIn("4 regions, 11 files", Hub.releases[plan["tag"]]["body"])
+
+    def test_packs_of_one_builder_never_go_into_a_release_of_the_other(self):
+        plan = self.build("--jobs", "1")
+        code, printed = self.packs("--regions", "berlin", "--index", self.root / "plan" / "index-v1.json",
+                                   "--upload", "--tag", plan["tag"], builder="versatiles")
+        self.assertIn("holds packs of the planetiler builder", str(code))
+        (self.root / "facts" / "packs-1.json").write_text(json.dumps(
+            dict(json.loads((self.root / "facts" / "packs-1.json").read_text()), builder="versatiles")))
+        code, _ = self.finish()
+        self.assertIn("holds packs of the versatiles builder, the plan planetiler", str(code))
+
+    def test_no_tool_ever_gets_the_jobs_token(self):
+        self.build("--regions", "liechtenstein")
+        calls = [json.loads(line) for line in (self.root / "planetiler-calls").read_text().splitlines()]
+        self.assertEqual(os.environ["GITHUB_TOKEN"], "ghs_job-token")
+        self.assertEqual([call["token"] for call in calls], [None])
+        self.assertEqual(calls[0]["poly"], ["liechtenstein", "1"])
+        self.assertIn("--offline", calls[0]["args"])
 
     def test_the_boundaries_file_is_the_same_bytes_every_time(self):
         index = geofabrik.Index(support.small_index())
@@ -375,10 +480,9 @@ class ScriptsTest(unittest.TestCase):
     def test_a_region_that_fails_does_not_stop_the_others_but_fails_the_job(self):
         self.plan()
         run(open_release, "--tag", self.outputs()["tag"], "--target", "abc")
-        Hub.fail_uploads_of = {"berlin.landcover-vector.pmtiles"}
-        code, printed = run(build_packs, "--regions", "bayern,berlin,switzerland", "--index",
-                            self.root / "plan" / "index-v1.json", "--out", self.root / "out", "--work", self.root / "work",
-                            "--upload", "--tag", self.outputs()["tag"])
+        Hub.fail_uploads_of = {"berlin.openmaptiles.pmtiles"}
+        code, printed = self.packs("--regions", "bayern,berlin,switzerland", "--index", self.root / "plan" / "index-v1.json",
+                                   "--upload", "--tag", self.outputs()["tag"])
         self.assertIn("1 of 3 regions failed: berlin", str(code))
         self.assertIn("::error::berlin:", printed)
         facts = json.loads((self.root / "out" / "packs.json").read_text())["regions"]
@@ -388,41 +492,93 @@ class ScriptsTest(unittest.TestCase):
 
     def test_a_pack_over_the_size_limit_fails_loudly(self):
         with mock.patch.object(cut.check_size, "__defaults__", (200,)):
-            code, printed = run(build_packs, "--regions", "switzerland", "--index", self.index_file, "--out",
-                                self.root / "out", "--work", self.root / "work")
+            code, printed = self.packs("--regions", "switzerland", "--index", self.index_file)
         self.assertIn("1 of 1 regions failed: switzerland", str(code))
-        self.assertIn("::error::switzerland: switzerland.osm-vector.pmtiles is", printed)
+        self.assertIn("::error::switzerland: switzerland.openmaptiles.pmtiles is", printed)
         self.assertIn("must be under", printed)
         self.assertEqual([p.name for p in (self.root / "out").iterdir()], ["packs.json"])
 
     def test_a_build_with_a_missing_region_writes_no_manifest(self):
         plan = self.build("--jobs", "2")
         (self.root / "facts" / "packs-2.json").unlink()
-        code, _ = run(build_finish, "--plan", self.root / "plan", "--facts", self.root / "facts", "--out",
-                      self.root / "out", "--work", self.root / "work", "--upload")
+        code, _ = self.finish("--upload")
         self.assertIn("planned regions were not built", str(code))
         self.assertNotIn("regions.unsigned.json", Hub.releases[plan["tag"]]["assets"])
         self.assertFalse((self.root / "out" / "regions.unsigned.json").exists())
 
     def test_a_release_that_lost_a_pack_gets_no_manifest(self):
         plan = self.build("--jobs", "2")
-        del Hub.releases[plan["tag"]]["assets"]["berlin.osm-vector.pmtiles"]
-        code, printed = run(build_finish, "--plan", self.root / "plan", "--facts", self.root / "facts", "--out",
-                            self.root / "out", "--work", self.root / "work", "--upload")
+        del Hub.releases[plan["tag"]]["assets"]["berlin.openmaptiles.pmtiles"]
+        code, printed = self.finish("--upload")
         self.assertIn("does not match release", str(code))
-        self.assertIn("::error::berlin tiles: the release has no file berlin.osm-vector.pmtiles", printed)
+        self.assertIn("::error::berlin tiles: the release has no file berlin.openmaptiles.pmtiles", printed)
         self.assertNotIn("regions.unsigned.json", Hub.releases[plan["tag"]]["assets"])
 
     def test_packs_are_not_uploaded_without_an_open_release(self):
-        code, _ = run(build_packs, "--regions", "berlin", "--index", self.index_file, "--out", self.root / "out",
-                      "--work", self.root / "work", "--upload", "--tag", "2026-12-13-europe")
+        code, _ = self.packs("--regions", "berlin", "--index", self.index_file, "--upload", "--tag", "2026-12-13-europe")
         self.assertIn("there is no release 2026-12-13-europe", str(code))
-        code, _ = run(build_packs, "--regions", "berlin", "--index", self.index_file, "--out", self.root / "out",
-                      "--work", self.root / "work", "--upload")
+        code, _ = self.packs("--regions", "berlin", "--index", self.index_file, "--upload")
         self.assertIn("--upload needs --tag", str(code))
-        code, _ = run(build_packs, "--regions", "atlantis", "--index", self.index_file, "--out", self.root / "out",
-                      "--work", self.root / "work")
+        code, _ = self.packs("--regions", "atlantis", "--index", self.index_file)
         self.assertIn("no region 'atlantis'", str(code))
+        code, _ = run(build_packs, "--regions", "berlin", "--out", self.root / "out", "--work", self.root / "work")
+        self.assertIn("needs --inputs", str(code))
+
+    def published_since_the_plan(self, change):
+        """A build's release, changed by `change` after its packs were built (a job run again later)."""
+        plan = self.build("--jobs", "1")
+        change(Hub.releases[plan["tag"]])
+        uploads = len(Hub.uploads)
+        return plan, uploads
+
+    def test_a_job_run_again_never_writes_into_a_published_or_signed_release(self):
+        """Re-running an old run's jobs does not run `plan` again: each job checks the release itself."""
+        cases = {
+            "is published": lambda r: r.update(prerelease=False),
+            "is published (or a draft)": lambda r: r.update(draft=True),
+            "has a signed regions.json": lambda r: r["assets"].update(
+                {"regions.json": {"id": 999, "name": "regions.json", "state": "uploaded"}}),
+        }
+        for expected, change in cases.items():
+            self.setUp()
+            plan, uploads = self.published_since_the_plan(change)
+            code, printed = self.packs("--regions", "berlin", "--index", self.root / "plan" / "index-v1.json",
+                                       "--upload", "--tag", plan["tag"])
+            self.assertIn(expected, str(code), printed)
+            code, printed = self.finish("--upload")
+            self.assertIn(expected, str(code), printed)
+            self.assertEqual(len(Hub.uploads), uploads, f"{expected}: nothing was uploaded")
+            self.assertEqual(Hub.deleted, [], f"{expected}: nothing was deleted")
+            self.assertNotIn("world", " ".join(p.name for p in (self.root / "out").iterdir()),
+                             "finish refuses before it cuts the world")
+
+    def test_a_runner_that_does_not_reach_geofabrik_stops_trying_after_two_regions(self):
+        self.plan()
+        run(open_release, "--tag", self.outputs()["tag"], "--target", "abc")
+        self.unreachable = {"bayern", "berlin"}
+        code, printed = self.packs("--regions", "liechtenstein,bayern,berlin,switzerland", "--index",
+                                   self.root / "plan" / "index-v1.json", "--upload", "--tag", self.outputs()["tag"])
+        self.assertIn("3 of 4 regions failed: bayern, berlin, switzerland", str(code))
+        self.assertIn("::error::bayern: the extract could not be downloaded", printed)
+        self.assertIn("::error::switzerland: not tried: the extracts of 2 regions in a row could not be downloaded", printed)
+        self.assertEqual(self.extract_downloads, ["liechtenstein"])
+
+    def test_one_extract_that_cannot_be_downloaded_does_not_stop_the_job(self):
+        self.plan()
+        run(open_release, "--tag", self.outputs()["tag"], "--target", "abc")
+        self.unreachable = {"bayern"}
+        code, printed = self.packs("--regions", "bayern,berlin,switzerland", "--index",
+                                   self.root / "plan" / "index-v1.json", "--upload", "--tag", self.outputs()["tag"])
+        self.assertIn("1 of 3 regions failed: bayern", str(code))
+        self.assertEqual(self.extract_downloads, ["berlin", "switzerland"])
+
+    def test_inputs_that_are_not_the_plans_stop_the_job_before_any_region(self):
+        plan = self.build("--regions", "liechtenstein", upload=False)
+        (self.inputs / "water_polygons.parquet").write_bytes(b"another day's water")
+        code, _ = self.packs("--regions", "switzerland", "--index", self.root / "plan" / "index-v1.json")
+        self.assertIn("water_polygons.parquet is not the one the plan names", str(code))
+        self.assertEqual(self.extract_downloads, ["liechtenstein"])
+        self.assertTrue(plan["test"])
 
 
 if __name__ == "__main__":

@@ -13,7 +13,8 @@ import json
 import re
 import urllib.parse
 
-from .cut import MAX_FILE_BYTES, TILE_SETS
+from .cut import MAX_FILE_BYTES
+from .geofabrik import ID as REGION_ID
 
 FORMAT = 1
 TYPE = "pubky-maps-regions"
@@ -46,38 +47,34 @@ def file_entry(facts: dict, url: str) -> dict:
     return {"url": url, "size": facts["size"], "sha256": facts["sha256"]}
 
 
-def merged_sources(facts_by_tile_set: dict[str, list[dict]], boundaries_date: str) -> dict:
-    """The manifest's `sources`; packs cut from different planet builds are refused."""
-    sources: dict[str, dict] = {}
-    for tile_set in TILE_SETS:
-        seen = {json.dumps(facts["source"], sort_keys=True) for facts in facts_by_tile_set.get(tile_set.name, [])}
-        if not seen:
-            raise ManifestError(f"no {tile_set.name} pack was built")
-        if len(seen) > 1:
-            raise ManifestError(
-                f"the {tile_set.name} packs come from different planet builds ({' / '.join(sorted(seen))}): "
-                "the planet file changed during the build. Run the build again."
-            )
-        source = json.loads(seen.pop())
-        entry = {"release": source["release"]}
-        if "data" in source:
-            entry["data"] = source["data"]
-        entry["schema"] = source["schema"]
-        sources[tile_set.name] = entry
-    sources["boundaries"] = {"release": boundaries_date}
-    return sources
+def merged_source(kind: str, facts: list[dict], where: str) -> dict:
+    """What `sources` says of one kind of file; packs from different builds of a source are refused."""
+    seen = {json.dumps(item["source"], sort_keys=True) for item in facts}
+    if len(seen) > 1:
+        raise ManifestError(
+            f"the {kind} files of {where} come from different builds of their source ({' / '.join(sorted(seen))}): "
+            "a source changed during the build. Run the build again."
+        )
+    return json.loads(seen.pop())
 
 
 def build(listed: list, packs: dict[str, dict[str, dict]], world: dict[str, dict], world_max_zoom: int,
-          boundaries: dict, boundaries_date: str, built: str, url_of) -> dict:
+          boundaries: dict, boundaries_date: str, built: str, url_of,
+          extracts: dict[str, dict] | None = None, inputs: dict | None = None) -> dict:
     """The manifest of one build.
 
     listed: every region in tree order (objects with id, name, parent, bbox);
-    packs: region id -> tile set name -> the pack's facts; world: tile set name -> facts;
-    boundaries: the boundaries file's facts; url_of: a file's name -> its address.
+    packs: region id -> the name of what made it ("openmaptiles", "osm-vector", ...) -> the pack's
+    facts (kind, size, sha256, source, data); world: the same for the world;
+    boundaries: the boundaries file's facts; url_of: a file's name -> its address;
+    extracts: region id -> size and SHA-256 of the OpenStreetMap extract it was built from;
+    inputs: what else the tiles were built from, for `sources`.
     """
-    kinds = {tile_set.name: tile_set.kind for tile_set in TILE_SETS}
-    by_tile_set: dict[str, list[dict]] = {name: [] for name in kinds}
+    unlisted = sorted(set(packs) - {region.id for region in listed})
+    if unlisted:
+        raise ManifestError(f"packs of regions the build did not plan: {', '.join(unlisted)}")
+    names = sorted({name for made in packs.values() for name in made})
+    by_kind: dict[str, list[dict]] = {}
     regions = []
     for region in listed:
         entry = {
@@ -87,31 +84,42 @@ def build(listed: list, packs: dict[str, dict[str, dict]], world: dict[str, dict
             "bbox": [round(value, 6) for value in region.bbox],
         }
         if region.id in packs:
+            missing = [name for name in names if name not in packs[region.id]]
+            if missing:
+                raise ManifestError(f"{region.id} has no {', '.join(missing)} pack")
             files = {}
-            for name, kind in kinds.items():
-                if name not in packs[region.id]:
-                    raise ManifestError(f"{region.id} has no {name} pack")
+            for name in names:
                 facts = packs[region.id][name]
-                by_tile_set[name].append(facts)
-                files[kind] = file_entry(facts, url_of(facts["name"]))
+                by_kind.setdefault(facts["kind"], []).append(facts)
+                files[facts["kind"]] = file_entry(facts, url_of(facts["name"]))
+            data = next((facts["data"] for facts in packs[region.id].values() if facts["kind"] == "tiles"), None)
+            if data is None:
+                raise ManifestError(f"{region.id}: its tiles do not say how old their OpenStreetMap data is")
+            entry["data"] = data
+            if extracts is not None:
+                if region.id not in extracts:
+                    raise ManifestError(f"{region.id}: the build does not say which extract it was built from")
+                entry["extract"] = {"size": extracts[region.id]["size"], "sha256": extracts[region.id]["sha256"]}
             entry["files"] = files
         regions.append(entry)
-    unlisted = sorted(set(packs) - {region.id for region in listed})
-    if unlisted:
-        raise ManifestError(f"packs of regions the build did not plan: {', '.join(unlisted)}")
-    world_files = {}
-    for name, kind in kinds.items():
-        if name not in world:
-            raise ManifestError(f"the world has no {name} pack")
-        by_tile_set[name].append(world[name])
-        world_files[kind] = file_entry(world[name], url_of(world[name]["name"]))
+    sources = {kind: merged_source(kind, facts, "the regions") for kind, facts in by_kind.items()}
+    if inputs:
+        sources["tiles"]["inputs"] = inputs
+    sources["boundaries"] = {"release": boundaries_date}
+    world_sources, world_files = {}, {}
+    for facts in world.values():
+        source = dict(facts["source"])
+        if facts.get("data"):
+            source["data"] = facts["data"]
+        world_sources[facts["kind"]] = source
+        world_files[facts["kind"]] = file_entry(facts, url_of(facts["name"]))
     manifest = {
         "format": FORMAT,
         "type": TYPE,
         "built": built,
-        "sources": merged_sources(by_tile_set, boundaries_date),
+        "sources": sources,
         "boundaries": file_entry(boundaries, url_of(boundaries["name"])),
-        "world": {"maxzoom": world_max_zoom, "files": world_files},
+        "world": {"maxzoom": world_max_zoom, "sources": world_sources, "files": world_files},
         "regions": regions,
     }
     problems = validate(manifest)
@@ -160,6 +168,20 @@ def _check_files(where: str, files, problems: list[str]) -> None:
         _check_file(f"{where} {kind}", entry, problems)
 
 
+def _check_source(where: str, source, problems: list[str]) -> None:
+    """A kind of file's source: the schema its tiles are in, the tool that made them, maybe a release."""
+    if not isinstance(source, dict):
+        problems.append(f"{where}: missing")
+        return
+    for name in ("schema", "tool"):
+        if not isinstance(source.get(name), str) or not source[name]:
+            problems.append(f"{where}: {name} is missing")
+    if "release" in source and (not isinstance(source["release"], str) or not _DATE.fullmatch(source["release"])):
+        problems.append(f"{where}: release is not a date")
+    if "data" in source and (not isinstance(source["data"], str) or not _TIME.fullmatch(source["data"])):
+        problems.append(f"{where}: data is not a UTC time")
+
+
 def _is_number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
@@ -182,41 +204,13 @@ def validate(manifest) -> list[str]:
     if not isinstance(manifest.get("built"), str) or not _TIME.fullmatch(manifest["built"]):
         problems.append("built is not a UTC time like 2026-12-13T04:10:00Z")
 
-    sources = manifest.get("sources")
-    if not isinstance(sources, dict):
-        problems.append("sources is missing")
-    else:
-        for tile_set in TILE_SETS:
-            source = sources.get(tile_set.name)
-            if not isinstance(source, dict):
-                problems.append(f"sources has no {tile_set.name}")
-                continue
-            if not isinstance(source.get("release"), str) or not _DATE.fullmatch(source["release"]):
-                problems.append(f"sources {tile_set.name}: release is not a date")
-            if not isinstance(source.get("schema"), str) or not source["schema"]:
-                problems.append(f"sources {tile_set.name}: schema is missing")
-            if tile_set.data_time_key is not None and (
-                    not isinstance(source.get("data"), str) or not _TIME.fullmatch(source["data"])):
-                problems.append(f"sources {tile_set.name}: data is not a UTC time")
-        edges = sources.get("boundaries")
-        if not isinstance(edges, dict) or not isinstance(edges.get("release"), str) or not _DATE.fullmatch(edges["release"]):
-            problems.append("sources boundaries: release is not a date")
-
     _check_file("boundaries", manifest.get("boundaries"), problems)
 
-    world = manifest.get("world")
-    if not isinstance(world, dict):
-        problems.append("world is missing")
-    else:
-        zoom = world.get("maxzoom")
-        if not isinstance(zoom, int) or isinstance(zoom, bool) or not 0 <= zoom <= 14:
-            problems.append("world: maxzoom is not a zoom from 0 to 14")
-        _check_files("world", world.get("files"), problems)
-
     regions = manifest.get("regions")
+    used: set[str] = set()
     if not isinstance(regions, list) or not regions:
         problems.append("regions is missing or empty")
-        return problems
+        regions = []
     seen: dict[str, dict] = {}
     has_parts: set[str] = set()
     for position, region in enumerate(regions):
@@ -227,6 +221,8 @@ def validate(manifest) -> list[str]:
         if region_id in seen:
             problems.append(f"{region_id}: listed twice")
             continue
+        if not REGION_ID.fullmatch(region_id):
+            problems.append(f"{region_id!r}: not an id like Geofabrik's (switzerland, us/california)")
         if not isinstance(region.get("name"), str) or not region["name"].strip():
             problems.append(f"{region_id}: no name")
         parent = region.get("parent")
@@ -243,10 +239,45 @@ def validate(manifest) -> list[str]:
             problems.append(f"{region_id}: bbox is not west, south, east, north in degrees")
         if "files" in region:
             _check_files(region_id, region["files"], problems)
+            if isinstance(region["files"], dict):
+                used.update(region["files"])
+            if not isinstance(region.get("data"), str) or not _TIME.fullmatch(region["data"]):
+                problems.append(f"{region_id}: data is not the UTC time of its OpenStreetMap data")
+            extract = region.get("extract")
+            if extract is not None and (
+                    not isinstance(extract, dict) or not isinstance(extract.get("size"), int)
+                    or isinstance(extract.get("size"), bool) or extract["size"] <= 0
+                    or not isinstance(extract.get("sha256"), str) or not _SHA256.fullmatch(extract["sha256"])):
+                problems.append(f"{region_id}: extract is not a size and a SHA-256")
         seen[region_id] = region
     for region_id, region in seen.items():
         if "files" not in region and region_id not in has_parts:
             problems.append(f"{region_id}: has neither files nor parts")
+
+    sources = manifest.get("sources")
+    if not isinstance(sources, dict):
+        problems.append("sources is missing")
+    else:
+        for kind in sorted(used):
+            _check_source(f"sources {kind}", sources.get(kind), problems)
+        edges = sources.get("boundaries")
+        if not isinstance(edges, dict) or not isinstance(edges.get("release"), str) or not _DATE.fullmatch(edges["release"]):
+            problems.append("sources boundaries: release is not a date")
+
+    world = manifest.get("world")
+    if not isinstance(world, dict):
+        problems.append("world is missing")
+    else:
+        zoom = world.get("maxzoom")
+        if not isinstance(zoom, int) or isinstance(zoom, bool) or not 0 <= zoom <= 14:
+            problems.append("world: maxzoom is not a zoom from 0 to 14")
+        _check_files("world", world.get("files"), problems)
+        world_sources = world.get("sources")
+        if not isinstance(world_sources, dict):
+            problems.append("world: sources is missing")
+        elif isinstance(world.get("files"), dict):
+            for kind in sorted(world["files"]):
+                _check_source(f"world sources {kind}", world_sources.get(kind), problems)
 
     if not problems:
         names: dict[str, str] = {}

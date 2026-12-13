@@ -1,11 +1,17 @@
-"""Cuts one pack: the tiles of one tile set that touch a region's polygon, as PMTiles with gzip.
+"""What every pack must be, and the VersaTiles builder.
 
-1. `versatiles convert --bbox` reads the polygon's bounding box out of VersaTiles' planet file over
-   HTTP range requests and writes it as PMTiles with gzip tiles. The planet file is never downloaded.
+Every pack, whichever builder made it, is checked here (`check_pack`: PMTiles 3, gzip, vector
+tiles, its zooms, under 2 GiB) and hashed.
+
+The VersaTiles builder (the fallback; Planetiler, planetiler.py, is the default) cuts the tiles of
+one tile set that touch a region's polygon out of VersaTiles' planet files:
+
+1. `versatiles convert --bbox` reads the polygon's bounding box out of the planet file over HTTP
+   range requests and writes it as PMTiles with gzip tiles. The planet file is never downloaded.
 2. `pmtiles extract --region` keeps the tiles that touch the polygon. They stay whole, so a tile
    that two neighbouring packs hold is the same in both.
 
-The finished file is then checked (format, compression, zooms, size) and hashed.
+The world pack (zoom 0 to 6) is always cut this way, whichever builder made the regions.
 """
 from __future__ import annotations
 
@@ -16,7 +22,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import pmtiles
-from .tools import ToolError, run, sha256_of
+from .tools import PINNED, ToolError, run, sha256_of
 
 # A file of a GitHub release must be under 2 GiB.
 MAX_FILE_BYTES = 2 * 1024 ** 3
@@ -26,6 +32,8 @@ CUT_TIMEOUT_SECONDS = 4 * 3600
 
 @dataclass(frozen=True)
 class TileSet:
+    """One of VersaTiles' planet files, and the packs cut from it."""
+
     name: str  # VersaTiles' name, part of the file name
     kind: str  # the name of the file in the manifest's `files`
     max_zoom: int
@@ -34,6 +42,20 @@ class TileSet:
 
     def url(self, base: str) -> str:
         return f"{base.rstrip('/')}/{self.name}/{self.name}.versatiles"
+
+    def describe(self, metadata: dict) -> tuple[dict, str | None]:
+        """(what the manifest's `sources` says of a pack's tiles, the time of its OpenStreetMap data)."""
+        built = metadata.get(self.build_time_key)
+        schema = metadata.get("tile_schema")
+        if not isinstance(built, str) or len(built) < 10 or not isinstance(schema, str) or not schema:
+            raise PackError(f"the {self.name} pack does not say which planet build or schema it holds")
+        data = None
+        if self.data_time_key is not None:
+            data = metadata.get(self.data_time_key)
+            if not isinstance(data, str) or not data:
+                raise PackError(f"the {self.name} pack does not say how old its OpenStreetMap data is")
+        tool = f"versatiles@{PINNED['versatiles']['version']}"
+        return {"schema": schema, "tool": tool, "release": built[:10]}, data
 
 
 PLANET_BASE = "https://download.versatiles.org"
@@ -56,8 +78,8 @@ def file_stem(region_id: str) -> str:
     return region_id.replace("/", "-")
 
 
-def pack_name(region_id: str, tile_set: TileSet) -> str:
-    return f"{file_stem(region_id)}.{tile_set.name}.pmtiles"
+def pack_name(region_id: str, output) -> str:
+    return f"{file_stem(region_id)}.{output.name}.pmtiles"
 
 
 def check_size(path: Path, limit: int = MAX_FILE_BYTES) -> int:
@@ -73,24 +95,13 @@ def check_size(path: Path, limit: int = MAX_FILE_BYTES) -> int:
     return size
 
 
-def source_of(metadata: dict, tile_set: TileSet) -> dict:
-    """Which planet build a pack was cut from, as the manifest's `sources` says it."""
-    built = metadata.get(tile_set.build_time_key)
-    schema = metadata.get("tile_schema")
-    if not isinstance(built, str) or len(built) < 10 or not isinstance(schema, str) or not schema:
-        raise PackError(f"the {tile_set.name} pack does not say which planet build or schema it holds")
-    source = {"release": built[:10], "schema": schema, "built": built}
-    if tile_set.data_time_key is not None:
-        data = metadata.get(tile_set.data_time_key)
-        if not isinstance(data, str) or not data:
-            raise PackError(f"the {tile_set.name} pack does not say how old its OpenStreetMap data is")
-        source["data"] = data
-    return source
+def check_pack(path: Path, output, max_zoom: int | None = None) -> dict:
+    """The facts of a finished pack; anything the app could not read or a release not take is refused.
 
-
-def check_pack(path: Path, tile_set: TileSet, max_zoom: int | None = None) -> dict:
-    """The facts of a finished pack; anything the app could not read or a release not take is refused."""
-    max_zoom = tile_set.max_zoom if max_zoom is None else max_zoom
+    `output` is what made it: a TileSet here, or planetiler.OPENMAPTILES. Its `describe` reads what
+    the manifest says of the pack from the pack's metadata.
+    """
+    max_zoom = output.max_zoom if max_zoom is None else max_zoom
     try:
         header, metadata = pmtiles.read(path)
     except (pmtiles.PmtilesError, OSError) as error:
@@ -107,12 +118,15 @@ def check_pack(path: Path, tile_set: TileSet, max_zoom: int | None = None) -> di
     if header.addressed_tiles == 0:
         raise PackError(f"{name} has no tiles")
     size = check_size(path)
+    source, data = output.describe(metadata)
     return {
         "name": name,
+        "kind": output.kind,
         "size": size,
         "sha256": sha256_of(path),
         "tiles": header.addressed_tiles,
-        "source": source_of(metadata, tile_set),
+        "source": source,
+        "data": data,
     }
 
 

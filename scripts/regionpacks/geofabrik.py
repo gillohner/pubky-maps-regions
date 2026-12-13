@@ -36,6 +36,7 @@ class Region:
     geometry: dict
     special: tuple[str, ...] = ()
     children: list[str] = field(default_factory=list)
+    pbf_url: str | None = None  # Geofabrik's latest OpenStreetMap extract of the region
 
     @property
     def bbox(self) -> tuple[float, float, float, float]:
@@ -94,7 +95,8 @@ class Index:
     """The regions of the index by id, each with its children that are not special."""
 
     def __init__(self, document: dict):
-        if document.get("type") != "FeatureCollection" or not isinstance(document.get("features"), list):
+        if (not isinstance(document, dict) or document.get("type") != "FeatureCollection"
+                or not isinstance(document.get("features"), list)):
             raise GeofabrikError("not Geofabrik's index: no FeatureCollection")
         self.regions: dict[str, Region] = {}
         for feature in document["features"]:
@@ -112,7 +114,9 @@ class Index:
             if parent is not None and not isinstance(parent, str):
                 raise GeofabrikError(f"{region_id} has a parent that is not an id")
             special = tuple(properties.get("special_regions") or ())
-            self.regions[region_id] = Region(region_id, name.strip(), parent, geometry, special)
+            pbf = (properties.get("urls") or {}).get("pbf")
+            pbf = pbf if isinstance(pbf, str) and pbf.startswith("https://") else None
+            self.regions[region_id] = Region(region_id, name.strip(), parent, geometry, special, pbf_url=pbf)
         for region in self.regions.values():
             if region.parent is None:
                 continue

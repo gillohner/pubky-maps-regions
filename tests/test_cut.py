@@ -1,4 +1,5 @@
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -55,13 +56,16 @@ class CheckPackTest(unittest.TestCase):
         self.assertEqual(facts["size"], self.path.stat().st_size)
         self.assertEqual(facts["sha256"], tools.sha256_of(self.path))
         self.assertEqual(facts["tiles"], 21060)
-        self.assertEqual(facts["source"], {"release": "2026-10-27", "schema": "shortbread@1.1",
-                                           "built": "2026-10-27T09:36:13.063Z", "data": "2026-10-19T00:00:04Z"})
+        self.assertEqual(facts["kind"], "tiles")
+        self.assertEqual(facts["source"], {"schema": "shortbread@1.1", "tool": "versatiles@5.17.1", "release": "2026-10-27"})
+        self.assertEqual(facts["data"], "2026-10-19T00:00:04Z")
 
     def test_land_cover_has_no_data_date(self):
         facts = cut.check_pack(self.write(support.LANDCOVER_METADATA, max_zoom=10), LANDCOVER)
-        self.assertEqual(facts["source"], {"release": "2026-11-02", "schema": "versatiles/landcover@1.0",
-                                           "built": "2026-11-02T03:48:55.670Z"})
+        self.assertEqual(facts["kind"], "landcover")
+        self.assertEqual(facts["source"], {"schema": "versatiles/landcover@1.0", "tool": "versatiles@5.17.1",
+                                           "release": "2026-11-02"})
+        self.assertIsNone(facts["data"])
 
     def test_what_the_app_cannot_read_is_refused(self):
         cases = {
@@ -240,6 +244,13 @@ class ToolsTest(unittest.TestCase):
             self.assertRegex(pin["sha256"], r"^[0-9a-f]{64}$", name)
             self.assertIn(f"v{pin['version']}/", pin["url"], name)
             self.assertTrue(pin["url"].startswith("https://github.com/"), name)
+
+    def test_a_tool_never_gets_the_jobs_token(self):
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "ghs_secret", "GH_TOKEN": "ghp_secret", "KEEP": "yes"}):
+            printed = tools.run([sys.executable, "-c",
+                                 "import os; print(sorted(k for k in ('GITHUB_TOKEN', 'GH_TOKEN', 'KEEP') if k in os.environ))"])
+        self.assertIn("['KEEP']", printed)
+        self.assertNotIn("secret", printed)
 
     def test_a_failing_command_says_what_it_printed(self):
         with self.assertRaises(tools.ToolError) as raised:

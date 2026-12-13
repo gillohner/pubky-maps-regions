@@ -1,12 +1,17 @@
-"""The two tools that cut packs, pinned by version and SHA-256, and how files are hashed.
+"""The tools that build packs, pinned by version and SHA-256, and how files are hashed.
 
+- `planetiler` (https://github.com/onthegomap/planetiler, Apache-2.0) builds a region's tiles from
+  its OpenStreetMap extract in the OpenMapTiles schema. The pinned download is its launcher, which
+  brings its own Java runtime.
 - `versatiles` (https://github.com/versatiles-org/versatiles-rs, MIT) reads a bounding box out of a
-  remote planet file over HTTP range requests.
+  remote planet file over HTTP range requests: the world pack, and the fallback builder.
 - `pmtiles` (https://github.com/protomaps/go-pmtiles, BSD-3-Clause) keeps the tiles that touch a
-  polygon.
+  polygon, and checks archives.
 
 The pinned downloads are Linux x86-64 builds, which is what the workflow's runners are. On another
-system, install the same versions yourself and name them in VERSATILES and PMTILES.
+system, install the same versions yourself and name them in PLANETILER, VERSATILES and PMTILES.
+
+A tool runs without the GitHub token of the job (GITHUB_TOKEN, GH_TOKEN): none of them needs it.
 """
 from __future__ import annotations
 
@@ -24,6 +29,12 @@ from pathlib import Path
 from . import USER_AGENT
 
 PINNED = {
+    "planetiler": {
+        "version": "0.11.2",
+        "url": "https://github.com/onthegomap/planetiler/releases/download/v0.11.2/planetiler_linux_amd64.tar.gz",
+        "sha256": "aef44a2ccc907d0aaf8d39fed80ac03f4d6df142dd3de5a43ba933f3fe252b04",
+        "version_args": ("--version",),
+    },
     "versatiles": {
         "version": "5.17.1",
         "url": "https://github.com/versatiles-org/versatiles-rs/releases/download/v5.17.1/versatiles-linux-musl-x86_64.tar.gz",
@@ -77,10 +88,19 @@ def download(url: str, to: Path, sha256: str | None = None, tries: int = 6, paus
     return Path(to)
 
 
+# Names a tool never gets from the environment.
+WITHHELD = ("GITHUB_TOKEN", "GH_TOKEN")
+
+
+def tool_environment() -> dict[str, str]:
+    return {name: value for name, value in os.environ.items() if name not in WITHHELD}
+
+
 def run(command: list[str], timeout: float | None = None) -> str:
     """Runs a command and returns what it printed; a failure carries the end of its output."""
     try:
-        done = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=timeout)
+        done = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=timeout,
+                              env=tool_environment())
     except subprocess.TimeoutExpired as error:
         raise ToolError(f"{command[0]} did not end within {timeout:.0f} s") from error
     except OSError as error:

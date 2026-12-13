@@ -6,15 +6,15 @@ the files' checks and uploads.
 """
 from __future__ import annotations
 
-from .cut import TILE_SETS
 from .geofabrik import tiles_in_bbox
 
+MAX_ZOOM = 14
 # The fixed work of a region, in tiles: checking, hashing and uploading its files.
 REGION_OVERHEAD_TILES = 40_000
 
 
 def weight(region) -> int:
-    return tiles_in_bbox(region.bbox, max(tile_set.max_zoom for tile_set in TILE_SETS)) + REGION_OVERHEAD_TILES
+    return tiles_in_bbox(region.bbox, MAX_ZOOM) + REGION_OVERHEAD_TILES
 
 
 def chunks(packs: list, count: int) -> list[list[str]]:
@@ -29,6 +29,10 @@ def chunks(packs: list, count: int) -> list[list[str]]:
     return [ids for _, ids in bins]
 
 
-def default_tag(date: str, root: str, test: bool) -> str:
-    """A release's tag: the build's date and what it holds, such as 2026-12-13-europe."""
-    return f"{date}-{root}-test" if test else f"{date}-{root}"
+def default_tag(date: str, root: str, test: bool, builder: str = "planetiler") -> str:
+    """A release's tag: the build's date and what it holds, such as 2026-12-13-europe.
+
+    A build with the fallback builder says so (2026-12-13-europe-versatiles).
+    """
+    tag = f"{date}-{root}" if builder == "planetiler" else f"{date}-{root}-{builder}"
+    return f"{tag}-test" if test else tag

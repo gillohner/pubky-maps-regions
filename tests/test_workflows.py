@@ -57,11 +57,23 @@ class WorkflowRulesTest(unittest.TestCase):
                 if in_run:
                     self.assertNotIn("${{", line, f"{path.name}: {line.strip()}")
 
-    def test_the_build_runs_monthly_and_by_hand_with_the_three_inputs(self):
+    def test_the_build_runs_monthly_and_by_hand_with_its_four_inputs(self):
         build = WORKFLOWS[0].read_text()
         self.assertRegex(build, r'cron: "\d+ \d+ \d+ \* \*"')
         inputs = re.findall(r"(?m)^      (\w+):\n        description:", build)
-        self.assertEqual(inputs, ["continent", "regions", "tag"])
+        self.assertEqual(inputs, ["continent", "regions", "tag", "builder"])
+        self.assertIn("options: [planetiler, versatiles]\n        default: planetiler", build)
+        self.assertIn("BUILDER: ${{ inputs.builder || 'planetiler' }}", build, "the monthly run has no inputs")
+
+    def test_planetilers_inputs_are_downloaded_once_and_shared_through_the_runs_cache(self):
+        build = WORKFLOWS[0].read_text()
+        keys = re.findall(r"key: (.+)", build)
+        self.assertEqual(keys, ["planetiler-inputs-${{ github.run_id }}"] * 3)
+        self.assertEqual(build.count("scripts/fetch_inputs.py --out"), 2, "in plan, and in the rehearsal")
+        packs = build[build.index("\n  packs:"):build.index("\n  finish:")]
+        self.assertIn("fail-on-cache-miss: true", packs)
+        self.assertNotIn("fetch_inputs.py", packs, "a packs job never downloads them itself")
+        self.assertIn('args+=(--inputs "$RUNNER_TEMP/inputs" --plan plan)', packs)
         self.assertIn("fail-fast: false", build)
         self.assertIn("--skip-if-current", build)
 

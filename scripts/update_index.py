@@ -74,6 +74,9 @@ def main() -> None:
         try:
             new = geofabrik.Index.read(fresh)
         except (geofabrik.GeofabrikError, ValueError) as error:
+            if args.check:  # a maintenance page or a new format: only a notice, the build uses the copy
+                print(f"::warning::update_index: the live index cannot be used, nothing compared: {error}")
+                return
             sys.exit(f"update_index: the downloaded index cannot be used: {error}")
         found = changes(old, new) if old is not None else [f"{len(new.regions)} regions"]
         if not found:

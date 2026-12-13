@@ -12,8 +12,7 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(list(built), ["format", "type", "built", "sources", "boundaries", "world", "regions"])
         self.assertEqual((built["format"], built["type"]), (1, "pubky-maps-regions"))
         self.assertEqual(built["sources"], {
-            "osm-vector": {"release": "2026-10-27", "data": "2026-10-19T00:00:04Z", "schema": "shortbread@1.1"},
-            "landcover-vector": {"release": "2026-11-02", "schema": "versatiles/landcover@1.0"},
+            "tiles": {"schema": "openmaptiles@3.16.0", "tool": "planetiler@0.11.2", "inputs": support.INPUTS},
             "boundaries": {"release": "2026-12-13"},
         })
         self.assertEqual(built["boundaries"], {
@@ -21,19 +20,40 @@ class BuildTest(unittest.TestCase):
             "size": 300, "sha256": "ab" * 32})
         self.assertEqual(built["world"]["maxzoom"], 6)
         self.assertEqual(list(built["world"]["files"]), ["tiles", "landcover"])
+        self.assertEqual(built["world"]["sources"], {
+            "tiles": {"schema": "shortbread@1.1", "tool": "versatiles@5.17.1", "release": "2026-10-27",
+                      "data": "2026-10-19T00:00:04Z"},
+            "landcover": {"schema": "versatiles/landcover@1.0", "tool": "versatiles@5.17.1", "release": "2026-11-02"},
+        })
         self.assertEqual([r["id"] for r in built["regions"]],
                          ["europe", "germany", "bayern", "berlin", "liechtenstein", "switzerland"])
 
-    def test_headings_have_no_files_and_packs_have_both(self):
+    def test_a_planetiler_region_has_its_tiles_data_date_and_extract(self):
         regions = {r["id"]: r for r in support.built_manifest()["regions"]}
         self.assertEqual(regions["europe"], {"id": "europe", "name": "Europe", "parent": None, "bbox": [-10, 35, 30, 60]})
         self.assertNotIn("files", regions["germany"])
         swiss = regions["switzerland"]
+        self.assertEqual(list(swiss), ["id", "name", "parent", "bbox", "data", "extract", "files"])
         self.assertEqual((swiss["parent"], swiss["bbox"]), ("europe", [6, 45.8, 10.5, 47.8]))
-        self.assertEqual(list(swiss["files"]), ["tiles", "landcover"])
+        self.assertEqual(swiss["data"], "2026-12-12T21:21:21Z")
+        self.assertEqual(swiss["extract"], support.extract_facts("switzerland"))
+        self.assertEqual(list(swiss["files"]), ["tiles"])
         self.assertEqual(swiss["files"]["tiles"]["url"],
-                         "https://github.com/someone/regions/releases/download/2026-12-13-europe/switzerland.osm-vector.pmtiles")
+                         "https://github.com/someone/regions/releases/download/2026-12-13-europe/switzerland.openmaptiles.pmtiles")
         self.assertEqual(set(swiss["files"]["tiles"]), {"url", "size", "sha256"})
+
+    def test_a_versatiles_build_has_map_and_land_cover_and_no_extract(self):
+        built = support.built_manifest(builder="versatiles")
+        self.assertEqual(built["sources"], {
+            "tiles": {"schema": "shortbread@1.1", "tool": "versatiles@5.17.1", "release": "2026-10-27"},
+            "landcover": {"schema": "versatiles/landcover@1.0", "tool": "versatiles@5.17.1", "release": "2026-11-02"},
+            "boundaries": {"release": "2026-12-13"},
+        })
+        swiss = next(r for r in built["regions"] if r["id"] == "switzerland")
+        self.assertEqual(list(swiss["files"]), ["landcover", "tiles"])
+        self.assertEqual(swiss["data"], "2026-10-19T00:00:04Z")
+        self.assertNotIn("extract", swiss)
+        self.assertEqual(manifest.validate(built), [])
 
     def test_the_signed_document_is_one_line_and_reads_back(self):
         built = support.built_manifest()
@@ -46,40 +66,58 @@ class BuildTest(unittest.TestCase):
         listed, packs = geofabrik.Index(index).selection("europe", ["switzerland"])
         self.assertIn("Zürich", manifest.serialize({"regions": [{"name": listed[1].name}]}))
 
-    def test_a_planned_region_without_a_pack_or_an_unplanned_pack_is_refused(self):
-        listed, packs = geofabrik.Index(support.small_index()).selection("europe", ["switzerland"])
-        world = {"osm-vector": support.pack_facts("world.osm-vector.pmtiles"),
-                 "landcover-vector": support.pack_facts("world.landcover-vector.pmtiles", tile_set="landcover-vector")}
+    def build(self, region_facts, world=None, listed=None, extracts=None):
+        if listed is None:
+            listed, _ = geofabrik.Index(support.small_index()).selection("europe", ["switzerland"])
         edges = {"name": "boundaries-europe.geojson.gz", "size": 300, "sha256": "ab" * 32}
+        return manifest.build(listed, region_facts, support.world_packs() if world is None else world, 6, edges,
+                              "2026-12-13", "2026-12-13T04:10:00Z",
+                              lambda name: manifest.release_url(support.REPO, support.TAG, name), extracts=extracts)
 
-        def build(region_facts, world_facts=world):
-            return manifest.build(listed, region_facts, world_facts, 6, edges, "2026-12-13", "2026-12-13T04:10:00Z",
-                                  lambda name: manifest.release_url(support.REPO, support.TAG, name))
-
-        only_map = {"switzerland": {"osm-vector": support.pack_facts("switzerland.osm-vector.pmtiles")}}
+    def test_a_planned_region_without_a_pack_or_an_unplanned_pack_is_refused(self):
+        listed, _ = geofabrik.Index(support.small_index()).selection("europe", ["switzerland", "liechtenstein"])
+        half = {"switzerland": support.region_packs("switzerland", builder="versatiles"),
+                "liechtenstein": {"osm-vector": support.region_packs("liechtenstein", builder="versatiles")["osm-vector"]}}
         with self.assertRaises(manifest.ManifestError) as raised:
-            build(only_map)
-        self.assertIn("switzerland has no landcover-vector pack", str(raised.exception))
+            self.build(half, listed=listed)
+        self.assertIn("liechtenstein has no landcover-vector pack", str(raised.exception))
         with self.assertRaises(manifest.ManifestError) as raised:
-            build({"switzerland": support.region_packs("switzerland"), "bayern": support.region_packs("bayern")})
+            self.build({"switzerland": support.region_packs("switzerland"), "bayern": support.region_packs("bayern")})
         self.assertIn("bayern", str(raised.exception))
-        with self.assertRaises(manifest.ManifestError):
-            build({"switzerland": support.region_packs("switzerland")}, {"osm-vector": world["osm-vector"]})
         with self.assertRaises(manifest.ManifestError) as raised:
-            build({})
+            self.build({})
         self.assertIn("not valid", str(raised.exception))
 
-    def test_packs_of_two_planet_builds_are_refused(self):
+    def test_a_region_without_its_extract_or_its_data_date_is_refused(self):
+        with self.assertRaises(manifest.ManifestError) as raised:
+            self.build({"switzerland": support.region_packs("switzerland")}, extracts={})
+        self.assertIn("switzerland: the build does not say which extract", str(raised.exception))
+        packs = support.region_packs("switzerland")
+        packs["openmaptiles"]["data"] = None
+        with self.assertRaises(manifest.ManifestError) as raised:
+            self.build({"switzerland": packs})
+        self.assertIn("do not say how old", str(raised.exception))
+
+    def test_packs_of_two_builds_of_a_source_are_refused(self):
+        listed, packs = geofabrik.Index(support.small_index()).selection("europe")
+        facts = {r.id: support.region_packs(r.id, builder="versatiles") for r in packs}
+        facts["berlin"]["osm-vector"]["source"]["release"] = "2026-12-01"
+        with self.assertRaises(manifest.ManifestError) as raised:
+            self.build(facts, listed=listed)
+        self.assertIn("a source changed during the build", str(raised.exception))
+        facts = {r.id: support.region_packs(r.id) for r in packs}
+        facts["berlin"]["openmaptiles"]["source"]["tool"] = "planetiler@0.11.3"
+        with self.assertRaises(manifest.ManifestError):
+            self.build(facts, listed=listed, extracts={r.id: support.extract_facts(r.id) for r in packs})
+
+    def test_regions_of_one_planetiler_build_may_hold_data_of_different_days(self):
         listed, packs = geofabrik.Index(support.small_index()).selection("europe")
         facts = {r.id: support.region_packs(r.id) for r in packs}
-        facts["berlin"]["osm-vector"]["source"] = dict(facts["berlin"]["osm-vector"]["source"],
-                                                       built="2026-12-01T00:00:00Z", release="2026-12-01")
-        world = {"osm-vector": support.pack_facts("world.osm-vector.pmtiles"),
-                 "landcover-vector": support.pack_facts("world.landcover-vector.pmtiles", tile_set="landcover-vector")}
-        with self.assertRaises(manifest.ManifestError) as raised:
-            manifest.build(listed, facts, world, 6, {"name": "b.gz", "size": 1, "sha256": "ab" * 32}, "2026-12-13",
-                           "2026-12-13T04:10:00Z", lambda name: manifest.release_url(support.REPO, support.TAG, name))
-        self.assertIn("planet file changed during the build", str(raised.exception))
+        facts["berlin"]["openmaptiles"]["data"] = "2026-12-13T21:20:03Z"
+        built = self.build(facts, listed=listed, extracts={r.id: support.extract_facts(r.id) for r in packs})
+        dates = {r["id"]: r["data"] for r in built["regions"] if "files" in r}
+        self.assertEqual(dates["berlin"], "2026-12-13T21:20:03Z")
+        self.assertEqual(dates["bayern"], "2026-12-12T21:21:21Z")
 
 
 class ValidateTest(unittest.TestCase):
@@ -101,7 +139,7 @@ class ValidateTest(unittest.TestCase):
             document["regions"][-1]["population"] = 8_700_000
             document["regions"][-1]["files"]["search"] = {
                 "url": "https://example.org/switzerland.search.db", "size": 64_000_000, "sha256": "cd" * 32, "rows": 5}
-            document["sources"]["search"] = {"release": "2026-12-12"}
+            document["sources"]["search"] = {"schema": "pubky-maps-search@1", "tool": "pipeline@1", "rows": 5}
 
         self.assertEqual(self.problems(add), [])
 
@@ -116,11 +154,21 @@ class ValidateTest(unittest.TestCase):
             "format is '1'": lambda d: d.update(format="1"),
             "type is 'update'": lambda d: d.update(type="update"),
             "built is not": lambda d: d.update(built="13 December"),
-            "sources has no osm-vector": lambda d: d["sources"].pop("osm-vector"),
-            "sources osm-vector: release": lambda d: d["sources"]["osm-vector"].update(release="October"),
-            "sources osm-vector: data": lambda d: d["sources"]["osm-vector"].pop("data"),
-            "sources landcover-vector: schema": lambda d: d["sources"]["landcover-vector"].update(schema=""),
+            "sources tiles: missing": lambda d: d["sources"].pop("tiles"),
+            "sources tiles: schema is missing": lambda d: d["sources"]["tiles"].update(schema=""),
+            "sources tiles: tool is missing": lambda d: d["sources"]["tiles"].pop("tool"),
+            "sources tiles: release is not a date": lambda d: d["sources"]["tiles"].update(release="October"),
+            "sources tiles: data is not a UTC time": lambda d: d["sources"]["tiles"].update(data="yesterday"),
             "sources boundaries": lambda d: d["sources"].pop("boundaries"),
+            "world sources landcover: missing": lambda d: d["world"]["sources"].pop("landcover"),
+            "world: sources is missing": lambda d: d["world"].pop("sources"),
+            "world sources tiles: schema is missing": lambda d: d["world"]["sources"]["tiles"].pop("schema"),
+            "switzerland: data is not the UTC time": lambda d: region(d).pop("data"),
+            "liechtenstein: data is not the UTC time": lambda d: region(d, "liechtenstein").update(data="2026-12-12"),
+            "switzerland: extract is not a size and a SHA-256": lambda d: region(d)["extract"].update(size=0),
+            "berlin: extract is not a size and a SHA-256": lambda d: region(d, "berlin").update(extract={"sha256": "ab"}),
+            "'../../x': not an id like Geofabrik's": lambda d: region(d).update(id="../../x"),
+            "'Switzerland': not an id like Geofabrik's": lambda d: region(d).update(id="Switzerland"),
             "boundaries: url": lambda d: d["boundaries"].update(url="http://example.org/b.gz"),
             "boundaries: not an object": lambda d: d.update(boundaries="b.gz"),
             "world is missing": lambda d: d.pop("world"),
@@ -134,7 +182,9 @@ class ValidateTest(unittest.TestCase):
             "liechtenstein: bbox": lambda d: region(d, "liechtenstein").update(bbox=[9, 47, 10]),
             "switzerland: files has no 'tiles'": lambda d: region(d)["files"].pop("tiles"),
             "switzerland tiles: size": lambda d: region(d)["files"]["tiles"].update(size=2 * 1024 ** 3),
-            "switzerland landcover: size": lambda d: region(d)["files"]["landcover"].update(size=0),
+            "switzerland tiles: size is not": lambda d: region(d)["files"]["tiles"].update(size=0),
+            "sources landcover: missing": lambda d: region(d)["files"].update(
+                landcover={"url": "https://example.org/sw.landcover.pmtiles", "size": 5, "sha256": "ab" * 32}),
             "switzerland tiles: sha256": lambda d: region(d)["files"]["tiles"].update(sha256="12"),
             "switzerland tiles: url": lambda d: region(d)["files"]["tiles"].update(url="https://example.org/dir/"),
             "berlin: its parent 'saxony' is not listed": lambda d: region(d, "berlin").update(parent="saxony"),
@@ -191,10 +241,12 @@ class ValidateTest(unittest.TestCase):
 
     def test_files_of_lists_every_file_once(self):
         files = manifest.files_of(self.good)
-        self.assertEqual(len(files), 1 + 2 + 4 * 2)
+        self.assertEqual(len(files), 1 + 2 + 4)
         self.assertEqual(files[0][0], "boundaries")
         self.assertIn("world tiles", [where for where, _ in files])
-        self.assertIn("berlin landcover", [where for where, _ in files])
+        self.assertIn("berlin tiles", [where for where, _ in files])
+        self.assertIn("world landcover", [where for where, _ in files])
+        self.assertEqual(len(manifest.files_of(support.built_manifest(builder="versatiles"))), 1 + 2 + 4 * 2)
 
     def test_file_names_are_the_end_of_the_address(self):
         self.assertEqual(manifest.file_name("https://mirror.example/packs/us-california.osm-vector.pmtiles?x=1"),

@@ -12,10 +12,23 @@ from .tools import sha256_of
 # Tags name a build: "2026-12-13-europe". They are part of every file's address.
 TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 
-OPEN_BODY = (
-    "Region packs for Pubky Maps, built by this repository's `build` workflow.\n\n"
-    "This build is still running. The app uses a build once it has `regions.json`, the signed manifest.\n"
-)
+# The line of a release's text that names the builder its packs come from.
+BUILDER_LINE = re.compile(r"(?m)^Builder: ([a-z]+)$")
+# Releases made before the line existed were all cut from VersaTiles' planet files.
+OLD_BUILDER = "versatiles"
+
+
+def open_body(builder: str) -> str:
+    return (
+        "Region packs for Pubky Maps, built by this repository's `build` workflow.\n\n"
+        "This build is still running. The app uses a build once it has `regions.json`, the signed manifest.\n\n"
+        f"Builder: {builder}\n"
+    )
+
+
+def builder_of(release: dict) -> str:
+    found = BUILDER_LINE.search(str(release.get("body") or ""))
+    return found.group(1) if found else OLD_BUILDER
 
 
 def check_tag(tag: str) -> str:
@@ -36,26 +49,41 @@ def is_test(release: dict) -> bool:
     return str(release.get("name") or "").startswith(TEST_NAME)
 
 
-def open_release(github: GitHub, tag: str, target: str, test: bool = False,
-                 log: Callable[[str], None] = print) -> dict:
-    """The build's pre-release, made when it is not there; a published or signed release is refused."""
-    check_tag(tag)
-    release = github.release_by_tag(tag)
-    if release is None:
-        release = github.create_release(tag, target, release_name(tag, test), OPEN_BODY, prerelease=True)
-        log(f"release {tag}: created as a pre-release")
-        return release
+def check_writable(github: GitHub, release: dict, test: bool, builder: str) -> list[dict]:
+    """Raises unless a build may write into the release; returns the release's files.
+
+    A build writes only into a pre-release of its own kind (test or full) and builder, which has no
+    signed manifest: files a signed manifest names must never change. Every job that uploads checks
+    this before its first upload, as a job run again can find the release published since.
+    """
+    tag = release.get("tag_name", "?")
+    if not release.get("prerelease") or release.get("draft"):
+        raise GitHubError(f"release {tag} is published (or a draft): a build only writes into a pre-release. Use another tag.")
     if is_test(release) != test:
         raise GitHubError(f"release {tag} is there as a {'test' if is_test(release) else 'full'} build: "
                           f"a {'test' if test else 'full'} build needs another tag.")
-    if not release.get("prerelease") or release.get("draft"):
-        raise GitHubError(f"release {tag} is published (or a draft): a build only writes into a pre-release. Use another tag.")
-    names = {asset.get("name") for asset in github.assets(release["id"])}
-    if manifests.SIGNED_NAME in names:
+    if builder_of(release) != builder:
+        raise GitHubError(f"release {tag} holds packs of the {builder_of(release)} builder: "
+                          f"a build with {builder} needs another tag.")
+    assets = github.assets(release["id"])
+    if any(asset.get("name") == manifests.SIGNED_NAME for asset in assets):
         raise GitHubError(
             f"release {tag} has a signed {manifests.SIGNED_NAME}: new packs would no longer match it. Use another tag."
         )
-    log(f"release {tag}: there already, a pre-release with {len(names)} files; files of the same name are replaced")
+    return assets
+
+
+def open_release(github: GitHub, tag: str, target: str, test: bool = False, builder: str = "planetiler",
+                 log: Callable[[str], None] = print) -> dict:
+    """The build's pre-release, made when it is not there; one the build may not write into is refused."""
+    check_tag(tag)
+    release = github.release_by_tag(tag)
+    if release is None:
+        release = github.create_release(tag, target, release_name(tag, test), open_body(builder), prerelease=True)
+        log(f"release {tag}: created as a pre-release")
+        return release
+    assets = check_writable(github, release, test, builder)
+    log(f"release {tag}: there already, a pre-release with {len(assets)} files; files of the same name are replaced")
     return release
 
 
@@ -136,21 +164,38 @@ def totals(manifest: dict) -> dict:
     }
 
 
-def describe(manifest: dict) -> str:
+def describe(manifest: dict, builder: str) -> str:
     """The release's text once its manifest is written; true before and after signing."""
     numbers = totals(manifest)
-    osm = manifest["sources"]["osm-vector"]
-    cover = manifest["sources"]["landcover-vector"]
+    tiles = manifest["sources"]["tiles"]
+    dates = sorted(region["data"][:10] for region in manifest["regions"] if "files" in region)
+    data = dates[0] if dates[0] == dates[-1] else f"{dates[0]} to {dates[-1]}"
+    world = manifest["world"]["sources"]["tiles"]
+    if tiles["schema"].startswith("openmaptiles@"):
+        made = (f"- Map: built with {tiles['tool'].replace('@', ' ')} from each region's OpenStreetMap extract "
+                f"(Geofabrik, data of {data}), {tiles['schema'].replace('@', ' ')} schema, zoom 0 to 14.\n")
+        credit = ("Map data © OpenStreetMap contributors, Open Database License; extracts by Geofabrik. "
+                  "Tile schema © OpenMapTiles, CC BY 4.0. Low zooms: Natural Earth (public domain). ")
+    else:
+        made = (f"- Map: VersaTiles `osm-vector` built {tiles['release']} from OpenStreetMap data of {data} "
+                f"({tiles['schema']}), zoom 0 to 14.\n")
+        cover = manifest["sources"].get("landcover")
+        if cover:
+            made += f"- Land cover: VersaTiles `landcover-vector` built {cover['release']} ({cover['schema']}), zoom 0 to 10.\n"
+        credit = "Map data © OpenStreetMap contributors, Open Database License. "
     return (
         "Region packs for Pubky Maps, built by this repository's `build` workflow.\n\n"
         f"- {numbers['regions']} regions, {numbers['files']} files, {numbers['bytes'] / 1e9:.2f} GB; "
         f"the largest is `{numbers['largest']['file']}` ({numbers['largest']['bytes'] / 1e6:.1f} MB).\n"
-        f"- Map: VersaTiles `osm-vector` built {osm['release']} from OpenStreetMap data of {osm['data'][:10]} "
-        f"({osm['schema']}), zoom 0 to 14.\n"
-        f"- Land cover: VersaTiles `landcover-vector` built {cover['release']} ({cover['schema']}), zoom 0 to 10.\n"
+        + made +
+        f"- World, zoom 0 to {manifest['world']['maxzoom']}: VersaTiles `osm-vector` and `landcover-vector` built "
+        f"{world.get('release', '?')} ({world['schema']}).\n"
         f"- Region boundaries: Geofabrik's index of {manifest['sources']['boundaries']['release']}.\n\n"
         "`regions.unsigned.json` lists every file with its size and SHA-256. The app uses a build once it has "
         "`regions.json`, the same manifest signed.\n\n"
-        "Map data © OpenStreetMap contributors, Open Database License. Land cover © ESA WorldCover project 2021 / "
-        "Contains modified Copernicus Sentinel data (2021) processed by ESA WorldCover consortium, CC BY 4.0.\n"
+        + credit +
+        "World map and land cover: VersaTiles, © OpenStreetMap contributors, ODbL; land cover © ESA WorldCover "
+        "project 2021 / Contains modified Copernicus Sentinel data (2021) processed by ESA WorldCover consortium, "
+        "CC BY 4.0.\n\n"
+        f"Builder: {builder}\n"
     )

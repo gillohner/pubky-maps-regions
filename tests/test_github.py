@@ -193,8 +193,10 @@ class OpenReleaseTest(unittest.TestCase):
         sent = json.loads(fake.calls[1][3])
         self.assertEqual(sent["name"], "Test build t")
         self.assertTrue(release.is_test(sent))
+        self.assertEqual(release.builder_of(sent), "planetiler")
         for name, test in (("Test build t", False), ("Region packs t", True)):
-            fake = FakeHub([("GET", "/releases/tags/t", 200, {}, {"id": 1, "prerelease": True, "name": name})])
+            fake = FakeHub([("GET", "/releases/tags/t", 200, {},
+                             {"id": 1, "prerelease": True, "name": name, "body": release.open_body("planetiler")})])
             with self.assertRaises(github.GitHubError) as raised:
                 release.open_release(fake.hub(), "t", "abc", test=test, log=fake.logged.append)
             self.assertIn("needs another tag", str(raised.exception))
@@ -215,10 +217,27 @@ class OpenReleaseTest(unittest.TestCase):
             fake = FakeHub([("POST", "uploads", 201, {}, stored)])
             release.upload(fake.hub(), {"id": 9}, path, sha, log=fake.logged.append, replaces=replaces)
 
+    def open(self, existing, assets=None, **options):
+        answers = [("GET", "/releases/tags/t", 200, {}, existing)]
+        if assets is not None:
+            answers.append(("GET", "/releases/1/assets", 200, {}, assets))
+        fake = FakeHub(answers)
+        return release.open_release(fake.hub(), "t", "abc", log=fake.logged.append, **options)
+
     def test_an_open_pre_release_is_used_again(self):
-        fake = FakeHub([("GET", "/releases/tags/t", 200, {}, {"id": 1, "prerelease": True, "draft": False}),
-                        ("GET", "/releases/1/assets", 200, {}, [{"name": "regions.unsigned.json"}])])
-        self.assertEqual(release.open_release(fake.hub(), "t", "abc", log=fake.logged.append)["id"], 1)
+        mine = {"id": 1, "prerelease": True, "draft": False, "body": release.open_body("planetiler")}
+        self.assertEqual(self.open(mine, [{"name": "regions.unsigned.json"}])["id"], 1)
+
+    def test_a_release_of_the_other_builder_is_refused(self):
+        theirs = {"id": 1, "tag_name": "t", "prerelease": True, "draft": False, "body": release.open_body("versatiles")}
+        with self.assertRaises(github.GitHubError) as raised:
+            self.open(theirs)
+        self.assertIn("holds packs of the versatiles builder: a build with planetiler needs another tag", str(raised.exception))
+        self.assertEqual(self.open(theirs, [], builder="versatiles")["id"], 1)
+        older = {"id": 1, "prerelease": True, "draft": False, "body": "Region packs, made before the builder line"}
+        self.assertEqual(release.builder_of(older), "versatiles")
+        with self.assertRaises(github.GitHubError):
+            self.open(older)
 
     def test_a_published_release_is_refused(self):
         fake = FakeHub([("GET", "/releases/tags/t", 200, {}, {"id": 1, "prerelease": False, "draft": False})])
@@ -227,10 +246,9 @@ class OpenReleaseTest(unittest.TestCase):
         self.assertIn("published", str(raised.exception))
 
     def test_a_signed_release_is_refused(self):
-        fake = FakeHub([("GET", "/releases/tags/t", 200, {}, {"id": 1, "prerelease": True, "draft": False}),
-                        ("GET", "/releases/1/assets", 200, {}, [{"name": "regions.json"}])])
+        mine = {"id": 1, "prerelease": True, "draft": False, "body": release.open_body("planetiler")}
         with self.assertRaises(github.GitHubError) as raised:
-            release.open_release(fake.hub(), "t", "abc", log=fake.logged.append)
+            self.open(mine, [{"name": "regions.json"}])
         self.assertIn("signed", str(raised.exception))
 
     def test_tags_that_would_break_an_address_are_refused(self):
@@ -259,7 +277,7 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(self.compare(), ([], []))
 
     def test_each_difference_is_found(self):
-        name = "switzerland.osm-vector.pmtiles"
+        name = "switzerland.openmaptiles.pmtiles"
         cases = {
             "the release has no file": lambda: self.assets.remove(self.asset(name)),
             "bytes in the release": lambda: self.asset(name).update(size=999),
@@ -277,14 +295,14 @@ class CompareTest(unittest.TestCase):
     def test_addresses_outside_the_release_are_refused(self):
         problems, _ = self.compare(tag="2026-11-13-europe")
         self.assertEqual(len(problems), len(self.assets))
-        self.manifest["regions"][-1]["files"]["tiles"]["url"] = "https://evil.example/switzerland.osm-vector.pmtiles"
+        self.manifest["regions"][-1]["files"]["tiles"]["url"] = "https://evil.example/switzerland.openmaptiles.pmtiles"
         problems, _ = self.compare()
         self.assertEqual(len(problems), 1)
         self.assertIn("is not a file of release", problems[0])
 
     def test_a_file_without_a_digest_is_downloaded_and_hashed(self):
         swiss = self.manifest["regions"][-1]["files"]["tiles"]
-        self.asset("switzerland.osm-vector.pmtiles")["digest"] = None
+        self.asset("switzerland.openmaptiles.pmtiles")["digest"] = None
         asked = []
 
         def hash_url(url):
@@ -307,14 +325,23 @@ class CompareTest(unittest.TestCase):
 
     def test_totals_and_release_text(self):
         numbers = release.totals(self.manifest)
-        self.assertEqual((numbers["regions"], numbers["headings"], numbers["files"]), (4, 2, 11))
-        self.assertEqual(numbers["bytes"], 300 + 5000 + 4000 + 4 * (1000 + 101))
+        self.assertEqual((numbers["regions"], numbers["headings"], numbers["files"]), (4, 2, 7))
+        self.assertEqual(numbers["bytes"], 300 + 5000 + 4000 + 4 * 1000)
         self.assertEqual(numbers["largest"]["file"], "world.osm-vector.pmtiles")
-        text = release.describe(self.manifest)
-        self.assertIn("4 regions, 11 files", text)
-        self.assertIn("OpenStreetMap data of 2026-10-19", text)
+        text = release.describe(self.manifest, "planetiler")
+        self.assertIn("4 regions, 7 files", text)
+        self.assertIn("built with planetiler 0.11.2 from each region's OpenStreetMap extract (Geofabrik, data of 2026-12-12)", text)
+        self.assertIn("openmaptiles 3.16.0 schema", text)
+        self.assertIn("© OpenMapTiles", text)
         self.assertIn("© OpenStreetMap contributors", text)
         self.assertIn("ESA WorldCover", text)
+        self.assertTrue(text.endswith("Builder: planetiler\n"))
+        self.assertEqual(release.builder_of({"body": text}), "planetiler")
+        old = release.describe(support.built_manifest(builder="versatiles"), "versatiles")
+        self.assertIn("4 regions, 11 files", old)
+        self.assertIn("OpenStreetMap data of 2026-10-19", old)
+        self.assertIn("Land cover: VersaTiles `landcover-vector` built 2026-11-02", old)
+        self.assertEqual(release.builder_of({"body": old}), "versatiles")
 
     def test_digest_field(self):
         self.assertEqual(github.digest_sha256({"digest": "sha256:" + "AB" * 32}), "ab" * 32)
