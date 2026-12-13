@@ -12,26 +12,39 @@ largest (Sweden) 1.2 GB. The packs are the files of this repository's
 
 | File | What it is |
 | --- | --- |
-| `<region>.osm-vector.pmtiles` | The region's map: OpenStreetMap vector tiles in the Shortbread schema, zoom 0 to 14 |
-| `<region>.landcover-vector.pmtiles` | The region's land cover (forest, grass, ice and so on), zoom 0 to 10 |
-| `world.osm-vector.pmtiles`, `world.landcover-vector.pmtiles` | The whole world at zoom 0 to 6: the map around the regions |
+| `<region>.openmaptiles.pmtiles` | The region's map: vector tiles in the OpenMapTiles schema, zoom 0 to 14, built from the region's OpenStreetMap extract |
+| `world.osm-vector.pmtiles`, `world.landcover-vector.pmtiles` | The whole world at zoom 0 to 6 in the Shortbread schema, with land cover: the map around the regions |
 | `boundaries-<continent>.geojson.gz` | The polygon of every region, to find the region a place is in |
 | `regions.unsigned.json` | The manifest as the build wrote it: every region and file with its size and SHA-256 |
 | `regions.json` | The same manifest, signed. The app reads this file and trusts nothing else |
 
 - Packs are [PMTiles](https://github.com/protomaps/PMTiles) version 3 with gzip tiles. A pack holds
-  every tile that touches the region's polygon, whole, so neighbouring packs fit without a seam.
+  every tile that touches the region's polygon. A tile at a border holds what the region's extract
+  holds: the region and a strip beyond its border.
+- The OpenMapTiles schema is the one of the app's online map style, so a downloaded region looks as
+  the online map does.
 - There is one pack per region that Geofabrik does not split further. A country with parts, such as
   Germany or France, is a heading in the app, and you download its parts.
+- A fallback builder cuts packs from VersaTiles' planet files instead, in the Shortbread schema
+  (`<region>.osm-vector.pmtiles` and `<region>.landcover-vector.pmtiles`); see
+  [The pipeline](docs/pipeline.md#the-two-builders).
 - [The manifest](docs/manifest.md) describes `regions.json`, and
   [The pipeline](docs/pipeline.md) how a release is built, signed and published.
 
 ## Where the data comes from
 
-- **Map tiles:** [VersaTiles](https://versatiles.org/)' planet file `osm-vector`, built from
-  OpenStreetMap. © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), available
-  under the [Open Database License](https://opendatacommons.org/licenses/odbl/) (ODbL).
-- **Land cover:** VersaTiles' planet file `landcover-vector`: ESA WorldCover 2021 with
+- **Map data:** OpenStreetMap, © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright),
+  available under the [Open Database License](https://opendatacommons.org/licenses/odbl/) (ODbL), in
+  [Geofabrik](https://download.geofabrik.de/)'s extracts of each region (ODbL 1.0).
+- **Tiles of a region:** built with [Planetiler](https://github.com/onthegomap/planetiler) in the
+  [OpenMapTiles](https://openmaptiles.org/) schema. The schema is © OpenMapTiles,
+  [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/): a map drawn from these tiles credits
+  "© OpenMapTiles © OpenStreetMap contributors". At the low zooms Planetiler adds
+  [Natural Earth](https://www.naturalearthdata.com/) (public domain), and for the sea and lakes
+  OpenStreetMap's [water polygons](https://osmdata.openstreetmap.de/data/water-polygons.html) and
+  [lake centerlines](https://github.com/acalcutt/osm-lakelines), both made from OpenStreetMap (ODbL).
+- **World pack and the fallback builder:** [VersaTiles](https://versatiles.org/)' planet files
+  `osm-vector` (OpenStreetMap, ODbL) and `landcover-vector`: ESA WorldCover 2021 with
   OpenStreetMap's land use. © OpenStreetMap contributors, ODbL. © ESA WorldCover project 2021 /
   Contains modified Copernicus Sentinel data (2021) processed by ESA WorldCover consortium,
   [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
@@ -40,16 +53,18 @@ largest (Sweden) 1.2 GB. The packs are the files of this repository's
   © Geofabrik GmbH and OpenStreetMap contributors, ODbL 1.0. Builds read the copy of the index in
   [`data/`](data/), which is that data and not under this repository's code licence.
 
-The pipeline changes no map data: it selects tiles and stores them with gzip instead of brotli.
-Each release names the planet build and the date of the OpenStreetMap data it holds.
+Each release names, for every region, the time of the OpenStreetMap data its tiles hold and the
+SHA-256 of the extract they were built from.
 
 ## Build a region yourself
 
-You need Python 3.12 or newer and Linux on x86-64. The two tools that cut packs,
-[`versatiles`](https://github.com/versatiles-org/versatiles-rs) 5.17.1 and
+You need Python 3.12 or newer, Linux on x86-64, and disk for Planetiler's inputs (about 0.9 GB)
+plus about ten times the region's extract. The tools,
+[Planetiler](https://github.com/onthegomap/planetiler) 0.11.2 (its launcher, which brings its own
+Java), [`versatiles`](https://github.com/versatiles-org/versatiles-rs) 5.17.1 and
 [`pmtiles`](https://github.com/protomaps/go-pmtiles) 1.31.2, are downloaded into `work/` and checked
-against pinned SHA-256 sums. On another system, install these versions yourself and set `VERSATILES`
-and `PMTILES` to their paths.
+against pinned SHA-256 sums. On another system, install these versions yourself and set
+`PLANETILER`, `VERSATILES` and `PMTILES` to their paths.
 
 1. List the regions and pick an id:
 
@@ -57,19 +72,27 @@ and `PMTILES` to their paths.
    python3 scripts/list_regions.py --root europe
    ```
 
-2. Cut the region's packs into `out/`:
+2. Download Planetiler's inputs into `inputs/` (Natural Earth, water polygons, lake centerlines):
 
    ```sh
-   python3 scripts/build_packs.py --regions liechtenstein --out out
+   python3 scripts/fetch_inputs.py --out inputs
    ```
 
-   The command reads the region out of VersaTiles' planet files over HTTP range requests; the planet
-   files (66 GB and 4 GB) are never downloaded. Liechtenstein takes about ten seconds and 5 MB,
-   Switzerland about two minutes and 355 MB. It ends with one line per region:
+3. Build the region's pack into `out/`:
+
+   ```sh
+   python3 scripts/build_packs.py --regions liechtenstein --inputs inputs --out out
+   ```
+
+   The command downloads the region's extract from Geofabrik, checks it against Geofabrik's MD5
+   sum, builds the tiles and deletes the extract. Liechtenstein takes a few seconds and makes
+   2.3 MB; Switzerland's extract is 553 MB and its pack 349 MB. It ends with one line per region:
 
    ```text
-   1/1 liechtenstein: osm-vector 4.2 MB (143 tiles), landcover-vector 0.4 MB (12 tiles), 9 s
+   1/1 liechtenstein: extract 3.5 MB (1 s), openmaptiles 2.3 MB (143 tiles, 8 s), 9 s
    ```
+
+   `--builder versatiles` cuts the region from VersaTiles' planet files instead and needs no inputs.
 
 To also get the world pack, the boundaries and a manifest for your packs, see
 [Build a whole manifest locally](docs/pipeline.md#build-a-whole-manifest-locally).
@@ -110,7 +133,7 @@ In the app, add the address of the mirror's `regions.json` to the region servers
 | `scripts/` | The pipeline's commands; each prints its usage with `--help` |
 | `scripts/regionpacks/` | Their shared code: region list, cutting, manifest, GitHub releases |
 | `data/` | The copy of Geofabrik's index that builds read, and when it was fetched |
-| `tests/` | Unit tests: `python3 -m unittest discover -s tests` (needs `cryptography`) |
+| `tests/` | Unit tests: `python3 -m unittest discover -s tests` (needs `cryptography`); no network |
 | `.github/workflows/build.yml` | Builds a continent's packs into a pre-release, monthly and by hand |
 | `.github/workflows/test.yml` | Runs the tests on every pull request |
 | `docs/` | [The manifest](docs/manifest.md), [the pipeline](docs/pipeline.md), [decisions](docs/decisions.md) |

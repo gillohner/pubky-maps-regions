@@ -33,25 +33,37 @@ the string. Check either file with `scripts/verify_manifest.py`.
 
 ## The manifest
 
-A manifest of one region, with line breaks added. The real document is one line.
+A manifest of one region, built with Planetiler, with line breaks added. The real document is one
+line.
 
 ```json
 {
   "format": 1,
   "type": "pubky-maps-regions",
-  "built": "2026-12-13T04:10:00Z",
+  "built": "2026-12-13T21:40:00Z",
   "sources": {
-    "osm-vector": {"release": "2026-10-27", "data": "2026-10-19T00:00:04Z", "schema": "shortbread@1.1"},
-    "landcover-vector": {"release": "2026-11-02", "schema": "versatiles/landcover@1.0"},
+    "tiles": {
+      "schema": "openmaptiles@3.16.0",
+      "tool": "planetiler@0.11.2",
+      "inputs": {
+        "natural-earth": {"version": "5.1.2", "files": 22, "sha256": "..."},
+        "water-polygons": {"size": 791246178, "sha256": "...", "modified": "Sun, 13 Dec 2026 06:11:29 GMT"},
+        "lake-centerlines": {"size": 67884453, "sha256": "...", "modified": "Wed, 11 Nov 2026 10:40:05 GMT"}
+      }
+    },
     "boundaries": {"release": "2026-12-13"}
   },
   "boundaries": {
     "url": "https://github.com/gillohner/pubky-maps-regions/releases/download/2026-12-13-europe/boundaries-europe.geojson.gz",
-    "size": 412345,
+    "size": 562737,
     "sha256": "<64 hex digits>"
   },
   "world": {
     "maxzoom": 6,
+    "sources": {
+      "tiles": {"schema": "shortbread@1.1", "tool": "versatiles@5.17.1", "release": "2026-10-27", "data": "2026-10-19T00:00:04Z"},
+      "landcover": {"schema": "versatiles/landcover@1.0", "tool": "versatiles@5.17.1", "release": "2026-11-02"}
+    },
     "files": {
       "tiles": {"url": ".../world.osm-vector.pmtiles", "size": 34132697, "sha256": "..."},
       "landcover": {"url": ".../world.landcover-vector.pmtiles", "size": 27812534, "sha256": "..."}
@@ -64,14 +76,19 @@ A manifest of one region, with line breaks added. The real document is one line.
       "name": "Switzerland",
       "parent": "europe",
       "bbox": [5.9544, 45.8164, 10.4958, 47.8113],
+      "data": "2026-12-12T21:21:21Z",
+      "extract": {"size": 553340901, "sha256": "..."},
       "files": {
-        "tiles": {"url": ".../switzerland.osm-vector.pmtiles", "size": 350586797, "sha256": "..."},
-        "landcover": {"url": ".../switzerland.landcover-vector.pmtiles", "size": 4334153, "sha256": "..."}
+        "tiles": {"url": ".../switzerland.openmaptiles.pmtiles", "size": 348605906, "sha256": "..."}
       }
     }
   ]
 }
 ```
+
+A build with the VersaTiles builder has the same shape. Its `sources` has `tiles` (`shortbread@1.1`)
+and `landcover` (`versatiles/landcover@1.0`), each with the planet file's `release`; its regions
+have `files.tiles` and `files.landcover`, the planet's `data` time, and no `extract`.
 
 ### Top level
 
@@ -101,22 +118,28 @@ app accepts a downloaded file only with this size and SHA-256, wherever it came 
 
 ### Sources
 
+`sources` has one entry for every kind of file the regions have, and `boundaries`:
+
 | Name | Value |
 | --- | --- |
-| `osm-vector` | The planet file of the map tiles: `release` is the day it was built, `data` the time of its OpenStreetMap data, `schema` the tile schema a style must draw. |
-| `landcover-vector` | The planet file of the land cover: `release` and `schema`. |
-| `boundaries` | `release` is the day the index of regions was fetched from Geofabrik. |
+| `<kind>.schema` | The schema of the tiles, with its version, such as `openmaptiles@3.16.0` or `shortbread@1.1`. The app draws a kind with the style for its schema. |
+| `<kind>.tool` | What made the files, with its version, such as `planetiler@0.11.2`. |
+| `<kind>.release` | When the source the files were cut from was built (VersaTiles' planet files only). |
+| `tiles.inputs` | With Planetiler: the inputs besides each region's extract, with their sizes and SHA-256. For people; the app ignores it. |
+| `boundaries.release` | The day the index of regions was fetched from Geofabrik. |
 
-Every pack of a manifest comes from the same build of a planet file.
+Every file of a kind in the manifest was made by the same tool from the same build of its source.
 
 ### Regions
 
 | Name | Value |
 | --- | --- |
-| `id` | The region's id in Geofabrik's index, such as `switzerland` or `us/california`. Unique. |
+| `id` | The region's id in Geofabrik's index, such as `switzerland` or `us/california`: lower-case letters and digits, parts joined by `-` or `/`. Unique. |
 | `name` | The region's name as Geofabrik writes it. |
 | `parent` | The `id` of the region this one is a part of, or `null` for a continent. The parent comes earlier in the list. |
 | `bbox` | West, south, east, north of the region's polygon, in degrees. |
+| `data` | Only with `files`: the time of the OpenStreetMap data the region's files hold, UTC. |
+| `extract` | Only with `files`, when the files were built from the region's OpenStreetMap extract: its `size` and `sha256`. |
 | `files` | Only for a region that can be downloaded: its files by kind. |
 
 - A region with `files` can be downloaded and has no parts. A region without `files` is a heading
@@ -125,13 +148,16 @@ Every pack of a manifest comes from the same build of a planet file.
 
   | Kind | File |
   | --- | --- |
-  | `tiles` | The map: PMTiles 3, gzip, vector tiles in `sources.osm-vector.schema`, zoom 0 to 14. Always there. |
-  | `landcover` | The land cover: PMTiles 3, gzip, zoom 0 to 10. |
+  | `tiles` | The map: PMTiles 3, gzip, vector tiles in `sources.tiles.schema`, zoom 0 to 14. Always there. |
+  | `landcover` | The land cover: PMTiles 3, gzip, zoom 0 to 10. Only from the VersaTiles builder; the OpenMapTiles schema has land cover in `tiles`. |
 
-  A later build may add kinds, such as a search index or routing data. A kind a build does not make
-  is left out.
-- A region's file changed when its `sha256` did. Cutting the same region from the same planet build
-  gives the same bytes, so a new release without new data changes nothing for a downloaded region.
+  A later build may add kinds, such as a search index or routing data, each with its entry in
+  `sources`. A kind a build does not make is left out.
+- Regions of one build may hold data of different days: Geofabrik makes each extract on its own.
+- A region's file changed when its `sha256` did.
+- A tile at the border of a region holds what the region's extract holds: the region and the strip
+  of Geofabrik's polygon beyond its border. Where two downloaded regions meet, each has its own
+  tiles of the border, each with its own side.
 
 ### Boundaries
 
@@ -142,9 +168,11 @@ The polygons are drawn generously around the borders and overlap at the edges.
 
 ### World pack
 
-`world.files` has the same kinds as a region's `files`, for the whole world from zoom 0 to
-`maxzoom` (the land cover never beyond its own highest zoom). It draws the map where no region is
-downloaded.
+`world.files` holds the whole world from zoom 0 to `maxzoom` (the land cover never beyond its own
+highest zoom), and `world.sources` says what its kinds of file are, as `sources` does for the
+regions, with the time of its OpenStreetMap data. It draws the map where no region is downloaded.
+The world can be in another schema than the regions: today it is cut from VersaTiles' planet files
+(Shortbread) with either builder.
 
 ## Versions
 
