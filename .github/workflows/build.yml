@@ -43,11 +43,11 @@ on:
         default: ""
         required: false
 concurrency:
-  # One build per continent, kind and tag at a time: two would write into the same release.
+  # One build per continent at a time, whatever its tag: two could write into the same release.
   # A pull request's rehearsal has a group of its own and never waits for a build.
   group: >-
     ${{ github.event_name == 'pull_request' && format('rehearsal-{0}', github.ref)
-    || format('build-{0}-{1}-{2}', inputs.continent || 'europe', inputs.regions != '' && 'test' || 'full', inputs.tag) }}
+    || format('build-{0}', inputs.continent || 'europe') }}
   cancel-in-progress: false
 permissions: {}
 env:
@@ -85,6 +85,7 @@ jobs:
     outputs:
       tag: ${{ steps.plan.outputs.tag }}
       build: ${{ steps.plan.outputs.build }}
+      test: ${{ steps.plan.outputs.test }}
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -107,7 +108,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           TAG: ${{ steps.plan.outputs.tag }}
-        run: python3 -I scripts/open_release.py --tag "$TAG" --target "$GITHUB_SHA"
+          TEST: ${{ steps.plan.outputs.test }}
+        run: |
+          args=(--tag "$TAG" --target "$GITHUB_SHA")
+          if [ "$TEST" = true ]; then args+=(--test); fi
+          python3 -I scripts/open_release.py "${args[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: plan
@@ -204,8 +209,7 @@ jobs:
           openssl pkey -in "$rehearsal/throwaway.pem" -pubout -outform DER | tail -c 32 | base64 -w0 > "$rehearsal/throwaway.pub"
           "$RUNNER_TEMP/venv/bin/python" -I scripts/sign_manifest.py --key "$rehearsal/throwaway.pem" \
             --public-key "$rehearsal/throwaway.pub" --release "$TAG" --repo "$GITHUB_REPOSITORY" \
-            --out "$rehearsal/regions.json" > "$rehearsal/sign.log"
-          grep -v '^  gh release' "$rehearsal/sign.log"
+            --out "$rehearsal/regions.json" --rehearsal
           "$RUNNER_TEMP/venv/bin/python" -I scripts/verify_manifest.py "$rehearsal/regions.json" \
             --public-key "$rehearsal/throwaway.pub" --release "$TAG" --repo "$GITHUB_REPOSITORY"
           rm -rf "$rehearsal"

@@ -20,8 +20,13 @@ UTF-8 bytes:
   the manifest only after the signature is valid.
 - The signature covers the string as it is. A reader must check the bytes of the string and then
   parse them, never parse and write the manifest again before checking.
-- The outer names differ from the update feed's (`feed`), and the manifest names its `type`, so a
-  signed update feed cannot stand in for a manifest, nor a manifest for a feed.
+- The same key signs the app's update feed, so neither document may pass as the other:
+  - A reader of manifests requires `type` to be `"pubky-maps-regions"`, which no update feed has.
+  - A manifest never has one of the update feed's names at its top level (`feed`, `app`, `channel`,
+    `versionCode`, `versionName`, `minSdk`, `apk`, `published`). A reader refuses a manifest that
+    has one. The outer names (`manifest`, `feed`) are not signed and prove nothing.
+  - `scripts/sign_manifest.py` signs only a manifest whose top-level names are exactly those of
+    [Top level](#top-level).
 
 `regions.unsigned.json` is the manifest alone, as the build wrote it: the same bytes that become
 the string. Check either file with `scripts/verify_manifest.py`.
@@ -144,7 +149,10 @@ downloaded.
 ## Versions
 
 - **Readers ignore names they do not know**, at every level: top level, `sources`, a region, a
-  region's `files`, a file. The pipeline adds names without changing `format`.
+  region's `files`, a file. The pipeline adds names without changing `format`. The one exception is
+  the update feed's names at the top level, which a reader refuses (see
+  [The signed file](#the-signed-file)). A new top-level name also needs a signing script that
+  knows it.
 - **`format` rises only for a change an older app cannot read correctly**: a name of this page that
   is removed or changes its meaning, or a file whose content an app of format 1 cannot read under
   the same kind. An app refuses a manifest whose `format` it does not know and keeps the last one

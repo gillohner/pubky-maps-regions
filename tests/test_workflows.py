@@ -65,6 +65,13 @@ class WorkflowRulesTest(unittest.TestCase):
         self.assertIn("fail-fast: false", build)
         self.assertIn("--skip-if-current", build)
 
+    def test_builds_of_a_continent_never_run_at_the_same_time(self):
+        build = WORKFLOWS[0].read_text()
+        group = re.search(r"(?ms)^concurrency:\n.*?group: >-\n(.*?)\n  cancel-in-progress: false", build).group(1)
+        self.assertIn("format('build-{0}', inputs.continent || 'europe')", group)
+        self.assertNotIn("inputs.tag", group)
+        self.assertNotIn("inputs.regions", group)
+
     def test_runners_are_pinned(self):
         for path in WORKFLOWS:
             self.assertEqual(set(re.findall(r"runs-on:\s*(\S+)", path.read_text())), {"ubuntu-24.04"}, path.name)

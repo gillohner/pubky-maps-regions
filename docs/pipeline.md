@@ -19,7 +19,8 @@ The workflow [`build.yml`](../.github/workflows/build.yml) has three kinds of jo
    - Splits the regions over 16 lists of about the same work, estimated from the number of tiles
      in each region's bounding box.
    - Opens the release as a pre-release. A release that is published, or that has a `regions.json`,
-     is refused: a build never changes files the app may use.
+     is refused: a build never changes files the app may use. A test build's release is named
+     "Test build".
 2. **packs**, one job per list, eight at a time (`scripts/build_packs.py`). For each region, and for
    each of the two tile sets:
    1. `versatiles convert --bbox … --compress gzip` reads the bounding box of the region's polygon
@@ -38,9 +39,9 @@ The workflow [`build.yml`](../.github/workflows/build.yml) has three kinds of jo
    - Compares the manifest with the release's files (name, size, SHA-256), uploads it, and writes
      the release's text.
    - Reads the manifest back from the release and checks it (`scripts/verify_manifest.py`).
-   - Rehearses the signing with a key made for this run only: `scripts/sign_manifest.py` against the
-     real release, then `scripts/verify_manifest.py` on the result. The key and the signed file are
-     thrown away.
+   - Rehearses the signing with a key made for this run only: `scripts/sign_manifest.py --rehearsal`
+     against the real release, then `scripts/verify_manifest.py` on the result. The key and the
+     signed file are thrown away.
 
 ### When something fails
 
@@ -50,7 +51,9 @@ The workflow [`build.yml`](../.github/workflows/build.yml) has three kinds of jo
   out.
 - **A region fails:** the other regions of the job are still built, and the job fails at its end,
   naming the region. Choose "Re-run failed jobs": the job builds its list again and replaces the
-  files, and `finish` runs once every list is built.
+  files, and `finish` runs once every list is built. Replacing a file costs two requests instead
+  of one. The workflow's token has 1,000 requests an hour, which a first build (about 470) and a
+  re-run of some lists stay under; beyond that, the upload waits for the limit to open again.
 - **The planet file changed during the build:** `finish` refuses to write a manifest of two planet
   builds. Run the whole build again, with a new tag.
 
@@ -59,6 +62,10 @@ The workflow [`build.yml`](../.github/workflows/build.yml) has three kinds of jo
 - **Monthly:** the workflow runs on the 3rd of each month for Europe, into the release
   `<date>-europe`. It builds nothing while the newest such release already holds the planet files'
   current build; VersaTiles rebuilds its planet a few times a year.
+
+  GitHub turns a scheduled workflow off when a public repository had no activity for 60 days, and
+  sends an email first. Turn it on again under Actions → build, or with
+  `gh workflow enable build.yml -R gillohner/pubky-maps-regions`.
 - **By hand:** run the workflow `build` (Actions → build → Run workflow, or `gh workflow run`):
 
   | Input | Meaning | Default |
@@ -74,7 +81,11 @@ The workflow [`build.yml`](../.github/workflows/build.yml) has three kinds of jo
     -f continent=europe -f regions=liechtenstein,switzerland
   ```
 
-  A test build is built and checked like a full one. It stays a pre-release and is never signed.
+  A test build is built and checked like a full one. Its release is named "Test build", stays a
+  pre-release, and `sign_manifest.py` refuses to sign it for the app.
+
+Only one build of a continent runs at a time; a second one waits. `continent` must be a region
+without a parent in Geofabrik's index. To build a part of a continent, name its regions.
 
 ## Sign and publish a build
 
@@ -92,7 +103,8 @@ Do this on the machine that holds the app's update-feed key. You need `python3` 
    The command downloads `regions.unsigned.json` from the release and compares every file it names
    with the release: the file must be part of this release, at this release's address, with the
    manifest's size and SHA-256. Then it signs and writes `regions.json` into the current folder.
-   When anything differs, it signs nothing and says what differs.
+   When anything differs, it signs nothing and says what differs. It also signs nothing when the
+   manifest has a top-level name a build does not write, or when the release is a test build.
 
 2. Upload the signed manifest and publish the release:
 
@@ -114,6 +126,14 @@ itself.
 
 The command does not prove that a pack's tiles are right: it signs what the build made. The build's
 workflow, the pinned tools and the public sources are what that rests on.
+
+The key that signs manifests also signs the app's update feed. The command therefore signs only a
+document that is a manifest and nothing more: `type` must be `pubky-maps-regions`, and every
+top-level name must be one of [the manifest's](manifest.md#top-level). A document with an update
+feed's names (`app`, `apk` and so on) is never signed.
+
+`--rehearsal` is for trying the signing with a throwaway key, as the workflow does. It also signs
+a test build, and prints no upload commands. Never give it the app's key.
 
 ## Build a whole manifest locally
 

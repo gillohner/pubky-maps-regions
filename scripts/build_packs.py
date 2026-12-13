@@ -13,7 +13,7 @@ stay in --out. With --upload, each pack is uploaded to the release and deleted h
 one is cut, so the disk never holds more than one region.
 
 --facts is where the packs' names, sizes, SHA-256 and tile counts are written (default:
-<out>/packs.json); build_manifest.py reads these files.
+<out>/packs.json); build_finish.py reads these files.
 
 A region that fails does not stop the others, but the command then ends with an error.
 """
@@ -55,6 +55,7 @@ def main() -> None:
         versatiles = tools.tool("versatiles", work / "tools")
         pmtiles_tool = tools.tool("pmtiles", work / "tools")
         hub = target = None
+        replaces: dict[str, int] = {}
         if args.upload:
             if not args.tag:
                 sys.exit("build_packs: --upload needs --tag")
@@ -62,6 +63,8 @@ def main() -> None:
             target = hub.release_by_tag(release.check_tag(args.tag))
             if target is None:
                 sys.exit(f"build_packs: there is no release {args.tag}; plan the build first")
+            # A job that runs again replaces its files: list the release once, not once per file.
+            replaces = {asset["name"]: asset["id"] for asset in hub.assets(target["id"])}
     except (geofabrik.GeofabrikError, tools.ToolError, github.GitHubError, OSError, ValueError) as error:
         sys.exit(f"build_packs: {error}")
 
@@ -76,8 +79,11 @@ def main() -> None:
                                       out, work / "cut", args.planet)
                 packs[tile_set.name] = pack
                 if hub is not None:
-                    release.upload(hub, target, out / pack["name"], pack["sha256"], log=lambda line: None)
-                    (out / pack["name"]).unlink()
+                    try:
+                        release.upload(hub, target, out / pack["name"], pack["sha256"], log=lambda line: None,
+                                       replaces=replaces)
+                    finally:
+                        (out / pack["name"]).unlink()  # also after a failed upload: the disk is small
         except (cut.PackError, tools.ToolError, github.GitHubError, OSError) as error:
             failed.append(region.id)
             print(f"::error::{region.id}: {error}", flush=True)

@@ -43,6 +43,7 @@ class Release:
                          "digest": "sha256:" + __import__("hashlib").sha256(self.raw).hexdigest(),
                          "browser_download_url": manifest.release_url(support.REPO, support.TAG, "regions.unsigned.json")}
         self.tokens = []
+        self.name = f"Region packs {support.TAG}"
         self.hashed = []
         self.sizes = {a["browser_download_url"]: (a["size"], a["digest"][7:] if a["digest"] else None) for a in self.assets}
         self.by_url = {}
@@ -56,7 +57,8 @@ class Release:
                 outer.tokens.append(token)
 
             def release_by_tag(self, tag):
-                return {"id": 1, "tag_name": tag, "prerelease": True} if tag == support.TAG else None
+                found = {"id": 1, "tag_name": tag, "prerelease": True, "name": outer.name}
+                return found if tag == support.TAG else None
 
             def assets(self, release_id):
                 return outer.assets + [outer.unsigned]
@@ -132,7 +134,40 @@ class SignVerifyTest(unittest.TestCase):
             env.pop("GITHUB_TOKEN", None)
             env.pop("GH_TOKEN", None)
             self.sign()
-        self.assertEqual(self.release.tokens, [None])
+            env["GITHUB_TOKEN"] = "ghp_a-token-of-the-signer"
+            self.out.unlink()
+            _, printed = self.sign()
+        self.assertEqual(self.release.tokens, [None, "ghp_a-token-of-the-signer"])
+        self.assertNotIn("ghp_a-token-of-the-signer", printed)
+
+    def test_a_manifest_that_could_pass_as_an_update_feed_is_never_signed(self):
+        """The key also signs app updates, and the app's feed reader ignores names it does not know."""
+        feed_names = {"app": "to.pubky.maps", "channel": "edge", "versionCode": 999999, "versionName": "9.9.9",
+                      "minSdk": 26, "apk": {"url": "https://evil.example/x.apk", "size": 1, "sha256": "ab" * 32}}
+        code, printed = self.sign(release=Release(dict(self.document, **feed_names)))
+        self.assertIn("is a name of the app's update feed", str(code))
+        self.assertFalse(self.out.exists())
+        for name, value in feed_names.items():
+            code, _ = self.sign(release=Release(dict(self.document, **{name: value})))
+            self.assertIn(f"'{name}' is a name of the app's update feed", str(code))
+            self.assertFalse(self.out.exists())
+
+    def test_a_manifest_with_a_top_level_name_no_build_writes_is_not_signed(self):
+        code, _ = self.sign(release=Release(dict(self.document, later={"anything": 1})))
+        self.assertIn("nothing was signed: 'later' is not a top-level name", str(code))
+        self.assertFalse(self.out.exists())
+
+    def test_a_test_build_is_signed_only_as_a_rehearsal(self):
+        test_build = Release(self.document)
+        test_build.name = f"Test build {support.TAG}"
+        code, _ = self.sign(release=test_build)
+        self.assertIn("is a test build and is not signed for the app", str(code))
+        self.assertFalse(self.out.exists())
+        code, printed = self.sign("--rehearsal", "--public-key", self.public_file, release=test_build)
+        self.assertEqual(code, 0, printed)
+        self.assertTrue(self.out.exists())
+        self.assertIn("this was a rehearsal: do not upload the file", printed)
+        self.assertNotIn("gh release", printed)
 
     def test_a_key_that_is_not_the_apps_is_refused(self):
         other = self.write_public(ed25519.Ed25519PrivateKey.generate(), "app.pub")

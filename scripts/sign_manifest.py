@@ -2,9 +2,11 @@
 """Signs a build's manifest: checks regions.unsigned.json against its release, writes regions.json.
 
 Usage: sign_manifest.py --key <Ed25519 private key, PEM> --release <tag>
-                        [--public-key <file>] [--repo owner/name] [--out regions.json]
+                        [--public-key <file>] [--repo owner/name] [--out regions.json] [--rehearsal]
 
-1. Downloads regions.unsigned.json from the release and checks its format.
+1. Downloads regions.unsigned.json from the release and checks its format. The manifest may hold
+   only the names a build writes at its top level: the key also signs the app's update feed, and a
+   document with other names is not signed.
 2. Compares every file the manifest names with the release: it must be a file of this release, at
    this release's address, with the manifest's size and SHA-256. The SHA-256 is the one GitHub
    computed when the file was uploaded (the release API's `digest`). A file without one is
@@ -18,6 +20,10 @@ Usage: sign_manifest.py --key <Ed25519 private key, PEM> --release <tag>
    refused, so a manifest no app accepts is never written.
 
 Nothing is uploaded. The command prints how to publish the signed file.
+
+A test build (a build of a region list) is refused, so that it cannot become the release the app
+reads. --rehearsal signs any build to try the signing, with a throwaway key: it must not be given
+the app's key, and what it writes must not be uploaded.
 
 Needs python3 and the `cryptography` package. The repository is public, so no token is needed; with
 GITHUB_TOKEN set, the API calls use it. The key is only read; nothing of it is printed.
@@ -78,6 +84,7 @@ def main() -> None:
     parser.add_argument("--public-key", help="the app's public key file, to check the signing key against")
     parser.add_argument("--repo", default=DEFAULT_REPO)
     parser.add_argument("--out", default=manifest.SIGNED_NAME)
+    parser.add_argument("--rehearsal", action="store_true", help="try the signing with a throwaway key")
     args = parser.parse_args()
 
     key = load_key(Path(args.key))
@@ -88,6 +95,9 @@ def main() -> None:
         target = hub.release_by_tag(tag)
         if target is None:
             sys.exit(f"sign_manifest: {args.repo} has no release {tag}")
+        if release.is_test(target) and not args.rehearsal:
+            sys.exit(f"sign_manifest: release {tag} is a test build and is not signed for the app "
+                     "(--rehearsal tries the signing with a throwaway key)")
         assets = hub.assets(target["id"])
         unsigned = [asset for asset in assets if asset.get("name") == manifest.UNSIGNED_NAME]
         if not unsigned or unsigned[0].get("state") != "uploaded":
@@ -101,6 +111,9 @@ def main() -> None:
             sys.exit(f"sign_manifest: {manifest.UNSIGNED_NAME} is not the file the release holds (SHA-256 differs)")
         document = raw.decode("utf-8")
         parsed = manifest.parse(document)
+        unknown = manifest.unsignable(parsed)
+        if unknown:
+            sys.exit("sign_manifest: nothing was signed: " + "; ".join(unknown))
         problems, notes = release.compare(parsed, assets, args.repo, tag, github.hash_url)
     except (github.GitHubError, manifest.ManifestError, OSError, UnicodeDecodeError) as error:
         sys.exit(f"sign_manifest: {error}")
@@ -123,6 +136,9 @@ def main() -> None:
           f"{numbers['bytes'] / 1e9:.2f} GB, each compared with the release")
     print(f"sign_manifest: signed with the key whose public key is {base64.b64encode(public).decode()}"
           + ("" if expected is not None else " (not compared with the app's key: no --public-key)"))
+    if args.rehearsal:
+        print("sign_manifest: this was a rehearsal: do not upload the file")
+        return
     print("To publish it:")
     print(f"  gh release upload {tag} {out} -R {args.repo}")
     print(f"  gh release edit {tag} -R {args.repo} --prerelease=false --latest")

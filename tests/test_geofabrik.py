@@ -40,6 +40,11 @@ class RegionListTest(unittest.TestCase):
         with self.assertRaises(geofabrik.GeofabrikError):
             self.index.selection("mars")
 
+    def test_a_root_that_is_a_part_of_another_region_is_refused(self):
+        with self.assertRaises(geofabrik.GeofabrikError) as raised:
+            self.index.selection("germany")
+        self.assertIn("germany is a part of europe", str(raised.exception))
+
     def test_ids_with_a_slash_are_read(self):
         _, packs = self.index.selection("asia")
         self.assertEqual([r.id for r in packs], ["us/california"])

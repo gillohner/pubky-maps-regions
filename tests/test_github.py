@@ -77,6 +77,22 @@ class RequestTest(unittest.TestCase):
         page = [{"id": n, "name": f"f{n}"} for n in range(100)]
         fake = FakeHub([("GET", "page=1", 200, {}, page), ("GET", "page=2", 200, {}, page[:17])])
         self.assertEqual(len(fake.hub().assets(1)), 117)
+        fake = FakeHub([("GET", "page=1", 200, {}, page), ("GET", "page=2", 200, {}, [])])
+        self.assertEqual(len(fake.hub().assets(1)), 100, "exactly one full page")
+
+    def test_a_rate_limit_longer_than_an_hour_fails(self):
+        fake = FakeHub([("GET", "/assets", 403, {"retry-after": "7200"}, {"message": "rate limit"})])
+        with self.assertRaises(github.GitHubError) as raised:
+            fake.hub().assets(1)
+        self.assertIn("rate limited for 7201 s", str(raised.exception))
+        self.assertEqual(fake.slept, [])
+
+    def test_a_body_cut_short_is_tried_again(self):
+        import http.client
+
+        fake = FakeHub([("GET", "/assets", http.client.IncompleteRead(b"[{"), {}, b""), ("GET", "/assets", 200, {}, [])])
+        self.assertEqual(fake.hub().assets(1), [])
+        self.assertEqual(fake.slept, [15.0])
 
     def test_recent_releases(self):
         fake = FakeHub([("GET", "/repos/someone/regions/releases?per_page=30", 200, {}, [{"tag_name": "a"}])])
@@ -118,20 +134,41 @@ class UploadTest(unittest.TestCase):
 
     def test_a_file_github_stored_differently_is_uploaded_again_then_refused(self):
         wrong = dict(self.stored, digest="sha256:" + "0" * 64)
-        listing = ("GET", "/releases/9/assets", 200, {}, [{"id": 5, "name": self.path.name}])
         delete = ("DELETE", "/releases/assets/5", 204, {}, b"")
         upload = ("POST", "uploads.github.com", 201, {}, wrong)
-        fake = FakeHub([upload, listing, delete, upload, listing, delete, upload])
+        fake = FakeHub([upload, delete, upload, delete, upload, delete])
         with self.assertRaises(github.GitHubError) as raised:
             fake.hub().upload_asset(9, self.path, self.sha)
         self.assertIn("failed 3 times", str(raised.exception))
         self.assertIn("0" * 64, str(raised.exception))
+        self.assertEqual(fake.answers, [], "the wrong file is deleted after the last try too")
 
     def test_a_short_upload_is_not_accepted(self):
         short = dict(self.stored, size=4999, digest=None)
-        fake = FakeHub([("POST", "uploads", 201, {}, short), ("GET", "/assets", 200, {}, []),
+        fake = FakeHub([("POST", "uploads", 201, {}, short), ("DELETE", "/releases/assets/5", 204, {}, b""),
                         ("POST", "uploads", 201, {}, dict(self.stored, digest=None))])
         self.assertEqual(fake.hub().upload_asset(9, self.path, self.sha)["size"], 5000)
+
+    def test_an_upload_github_refuses_leaves_no_file_behind(self):
+        refused = ("POST", "uploads", 400, {}, {"message": "Bad Size"})
+        listing = ("GET", "/releases/9/assets", 200, {}, [{"id": 8, "name": self.path.name}, {"id": 3, "name": "other"}])
+        delete = ("DELETE", "/releases/assets/8", 204, {}, b"")
+        fake = FakeHub([refused, listing, delete] * 3)
+        with self.assertRaises(github.GitHubError) as raised:
+            fake.hub().upload_asset(9, self.path, self.sha)
+        self.assertIn("HTTP 400", str(raised.exception))
+        self.assertEqual(fake.answers, [])
+        self.assertEqual(fake.slept, [10.0, 20.0])
+
+    def test_a_name_that_stays_taken_fails_without_deleting_at_the_end(self):
+        taken = ("POST", "uploads", 422, {}, {"errors": [{"code": "already_exists"}]})
+        listing = ("GET", "/releases/9/assets", 200, {}, [{"id": 4, "name": self.path.name}])
+        delete = ("DELETE", "/releases/assets/4", 204, {}, b"")
+        fake = FakeHub([taken, listing, delete, taken, listing, delete, taken])
+        with self.assertRaises(github.GitHubError) as raised:
+            fake.hub().upload_asset(9, self.path, self.sha)
+        self.assertIn("already there", str(raised.exception))
+        self.assertEqual(fake.answers, [])
 
     def test_a_broken_connection_is_tried_again_with_the_whole_file(self):
         fake = FakeHub([("POST", "uploads", BrokenPipeError("pipe"), {}, b""), ("POST", "uploads", 201, {}, self.stored)])
@@ -147,6 +184,36 @@ class OpenReleaseTest(unittest.TestCase):
         sent = json.loads(fake.calls[1][3])
         self.assertEqual((sent["tag_name"], sent["target_commitish"], sent["prerelease"], sent["make_latest"]),
                          ("2026-12-13-europe", "abc123", True, "false"))
+        self.assertEqual(sent["name"], "Region packs 2026-12-13-europe")
+        self.assertFalse(release.is_test(sent))
+
+    def test_a_test_build_is_named_so_and_never_shares_a_release_with_a_full_build(self):
+        fake = FakeHub([("GET", "/releases/tags/t", 404, {}, {}), ("POST", "/releases", 201, {}, {"id": 1})])
+        release.open_release(fake.hub(), "t", "abc", test=True, log=fake.logged.append)
+        sent = json.loads(fake.calls[1][3])
+        self.assertEqual(sent["name"], "Test build t")
+        self.assertTrue(release.is_test(sent))
+        for name, test in (("Test build t", False), ("Region packs t", True)):
+            fake = FakeHub([("GET", "/releases/tags/t", 200, {}, {"id": 1, "prerelease": True, "name": name})])
+            with self.assertRaises(github.GitHubError) as raised:
+                release.open_release(fake.hub(), "t", "abc", test=test, log=fake.logged.append)
+            self.assertIn("needs another tag", str(raised.exception))
+
+    def test_a_file_listed_before_is_deleted_with_one_request_before_its_upload(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "berlin.osm-vector.pmtiles"
+            path.write_bytes(b"new")
+            sha = tools.sha256_of(path)
+            stored = {"id": 6, "name": path.name, "size": 3, "state": "uploaded", "digest": f"sha256:{sha}"}
+            fake = FakeHub([("DELETE", "/releases/assets/44", 204, {}, b""), ("POST", "uploads", 201, {}, stored)])
+            replaces = {path.name: 44, "other": 45}
+            release.upload(fake.hub(), {"id": 9}, path, sha, log=fake.logged.append, replaces=replaces)
+            self.assertEqual(replaces, {"other": 45})
+            fake = FakeHub([("POST", "uploads", 201, {}, stored)])
+            release.upload(fake.hub(), {"id": 9}, path, sha, log=fake.logged.append, replaces=replaces)
 
     def test_an_open_pre_release_is_used_again(self):
         fake = FakeHub([("GET", "/releases/tags/t", 200, {}, {"id": 1, "prerelease": True, "draft": False}),
@@ -253,7 +320,91 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(github.digest_sha256({"digest": "sha256:" + "AB" * 32}), "ab" * 32)
         for missing in ({}, {"digest": None}, {"digest": "md5:abc"}, {"digest": "sha256:abc"}):
             self.assertIsNone(github.digest_sha256(missing))
-        self.assertEqual(manifest.UNSIGNED_NAME, "regions.unsigned.json")
+
+
+class RealSocketTest(unittest.TestCase):
+    """The parts that talk HTTP, against a server on this machine."""
+
+    def setUp(self):
+        import http.server
+        import threading
+
+        test = self
+        test.requests = []
+        test.cut_short = 0
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def answer(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length)
+                test.requests.append((self.command, self.path, dict(self.headers), body))
+                if self.path == "/missing":
+                    data = b'{"message":"Not Found"}'
+                    self.send_response(404)
+                elif self.path == "/big":
+                    data = b"x" * 5000
+                    self.send_response(200)
+                else:
+                    data = b'{"ok":true}'
+                    self.send_response(200)
+                self.send_header("X-RateLimit-Remaining", "59")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if test.cut_short > 0:
+                    test.cut_short -= 1
+                    self.wfile.write(data[:3])
+                    self.connection.close()
+                    return
+                self.wfile.write(data)
+
+            do_GET = do_POST = answer
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def test_transport_gives_status_headers_and_body_also_for_errors(self):
+        status, headers, body = github.urllib_transport("GET", self.base + "/x", {"User-Agent": "t"}, None, 10)
+        self.assertEqual((status, headers["x-ratelimit-remaining"], body), (200, "59", b'{"ok":true}'))
+        status, _, body = github.urllib_transport("GET", self.base + "/missing", {}, None, 10)
+        self.assertEqual((status, json.loads(body)["message"]), (404, "Not Found"))
+
+    def test_transport_sends_a_file_with_its_length(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "pack"
+            path.write_bytes(b"tiles" * 20000)
+            with path.open("rb") as file:
+                status, _, _ = github.urllib_transport(
+                    "POST", self.base + "/upload", {"Content-Length": "100000", "Content-Type": "application/octet-stream"},
+                    file, 10)
+        method, _, headers, body = self.requests[0]
+        self.assertEqual((status, method, headers["Content-Length"], len(body)), (200, "POST", "100000", 100000))
+        self.assertNotIn("Transfer-Encoding", headers)
+
+    def test_fetch_and_hash_url(self):
+        import hashlib
+
+        self.assertEqual(github.fetch(self.base + "/x"), b'{"ok":true}')
+        self.assertEqual(github.hash_url(self.base + "/big"), (5000, hashlib.sha256(b"x" * 5000).hexdigest()))
+        with self.assertRaises(github.GitHubError) as raised:
+            github.fetch(self.base + "/big", limit=100)
+        self.assertIn("larger than 100 bytes", str(raised.exception))
+        self.assertIn("pubky-maps-regions", self.requests[0][2]["User-Agent"])
+        self.assertNotIn("Authorization", self.requests[0][2])
+
+    def test_a_download_cut_short_is_tried_again_and_a_missing_file_fails(self):
+        slept = []
+        self.cut_short = 2
+        self.assertEqual(github.hash_url(self.base + "/big", sleep=slept.append)[0], 5000)
+        self.assertEqual(slept, [10.0, 20.0])
+        with self.assertRaises(github.GitHubError) as raised:
+            github.fetch(self.base + "/missing", sleep=slept.append)
+        self.assertIn("could not download", str(raised.exception))
 
 
 if __name__ == "__main__":

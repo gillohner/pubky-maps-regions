@@ -112,6 +112,8 @@ class ValidateTest(unittest.TestCase):
         cases = {
             "format is 2": lambda d: d.update(format=2),
             "format is True": lambda d: d.update(format=True),
+            "format is 1.0": lambda d: d.update(format=1.0),
+            "format is '1'": lambda d: d.update(format="1"),
             "type is 'update'": lambda d: d.update(type="update"),
             "built is not": lambda d: d.update(built="13 December"),
             "sources has no osm-vector": lambda d: d["sources"].pop("osm-vector"),
@@ -157,11 +159,30 @@ class ValidateTest(unittest.TestCase):
 
         self.assertTrue(any("bayern: its parent 'germany' is not listed before it" in p for p in self.problems(swap)))
 
-    def test_no_region_with_files(self):
+    def test_headings_alone_are_no_manifest(self):
         def strip(document):
             document["regions"] = [r for r in document["regions"] if "files" not in r]
 
-        self.assertTrue(self.problems(strip))
+        found = self.problems(strip)
+        self.assertIn("germany: has neither files nor parts", found)
+        self.assertNotIn("europe: has neither files nor parts", found)
+
+    def test_a_manifest_can_never_carry_the_update_feeds_names(self):
+        """The same key signs the app's update feed, whose reader ignores names it does not know."""
+        feed = {"app": "to.pubky.maps", "channel": "edge", "versionCode": 999999, "versionName": "9.9.9", "minSdk": 26,
+                "apk": {"url": "https://evil.example/x.apk", "size": 1, "sha256": "ab" * 32}, "feed": "{}",
+                "published": "2026-12-13T00:00:00Z"}
+        for name, value in feed.items():
+            found = self.problems(lambda d, name=name, value=value: d.update({name: value}))
+            self.assertEqual(found, [f"{name!r} is a name of the app's update feed and must not be in a manifest"])
+
+    def test_only_a_manifest_with_the_names_a_build_writes_is_signable(self):
+        self.assertEqual(manifest.unsignable(self.good), [])
+        later = dict(self.good, later={"anything": 1}, App="x")
+        self.assertEqual(manifest.validate(later), [])
+        self.assertEqual(manifest.unsignable(later), ["'later' is not a top-level name of a manifest of format 1",
+                                                      "'App' is not a top-level name of a manifest of format 1"])
+        self.assertEqual(tuple(self.good), manifest.TOP_LEVEL)
 
     def test_parse_refuses_what_is_not_a_manifest(self):
         for document in ("", "[]", "{", json.dumps({"format": 1})):

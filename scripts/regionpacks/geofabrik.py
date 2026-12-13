@@ -158,6 +158,11 @@ class Index:
 
         With `only`, the packs are these regions and the manifest holds them and what is above them.
         """
+        if self.get(root).parent is not None:
+            raise GeofabrikError(
+                f"{root} is a part of {self.get(root).parent}: a build is of a region without a parent "
+                f"(a continent). To build only some regions, name them."
+            )
         packs = self.leaves(root)
         if only is not None:
             wanted = list(dict.fromkeys(only))

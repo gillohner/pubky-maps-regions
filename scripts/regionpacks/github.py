@@ -10,6 +10,7 @@ compared with the local file, so a pack that changed on its way is noticed at on
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import time
@@ -21,6 +22,8 @@ from typing import Callable
 
 from . import USER_AGENT
 
+# What a connection that broke raises: socket errors, and http.client's own (a body cut short).
+NETWORK_ERRORS = (OSError, http.client.HTTPException)
 API = "https://api.github.com"
 UPLOADS = "https://uploads.github.com"
 # The longest wait for a rate limit to open again; GitHub's limits are per hour.
@@ -106,7 +109,7 @@ class GitHub:
             data = reopen() if reopen is not None else body
             try:
                 status, answer_headers, raw = self._transport(method, url, self._headers(headers), data, timeout)
-            except (OSError, TimeoutError) as error:
+            except NETWORK_ERRORS as error:
                 last = f"{type(error).__name__}: {error}"
                 wait = 15.0 * attempt
             else:
@@ -169,6 +172,12 @@ class GitHub:
     def delete_asset(self, asset_id: int) -> None:
         self.request("DELETE", f"{API}/repos/{self.repo}/releases/assets/{asset_id}", expect=(204, 404))
 
+    def delete_named(self, release_id: int, name: str) -> None:
+        """Deletes the release's file of this name, if there is one."""
+        for old in self.assets(release_id):
+            if old.get("name") == name:
+                self.delete_asset(old["id"])
+
     def upload_asset(self, release_id: int, path: Path, sha256: str, content_type: str = "application/octet-stream") -> dict:
         """Uploads a file to a release, replacing one of the same name, and checks what GitHub stored."""
         path = Path(path)
@@ -182,7 +191,6 @@ class GitHub:
                 status, asset = self.request("POST", url, headers=headers, timeout=3600, expect=(201, 422),
                                              reopen=lambda: path.open("rb"))
             except GitHubError as error:
-                # A broken upload can leave a file without content under the name.
                 last = str(error)
                 status, asset = 0, None
             if status == 201:
@@ -192,14 +200,20 @@ class GitHub:
                 last = f"GitHub stored {asset.get('size')} bytes, sha256 {stored}, state {asset.get('state')}"
             elif status == 422:
                 last = "a file of that name is already there"
-            if attempt == tries:
-                break
-            self._log(f"GitHub: upload of {path.name} did not work ({last[:160]}); replacing it")
-            for old in self.assets(release_id):
-                if old.get("name") == path.name:
-                    self.delete_asset(old["id"])
-            if status != 422:
-                self._sleep(10.0 * attempt)
+            # Clear the name for the next try. After the last try, only what this upload left is
+            # deleted: a file that is not the local one, or the empty file of a broken upload.
+            try:
+                if status == 201:
+                    self.delete_asset(asset["id"])
+                elif attempt < tries or status == 0:
+                    self.delete_named(release_id, path.name)
+            except GitHubError as error:
+                if attempt < tries:
+                    last = f"{last}; and the file could not be deleted: {error}"
+            if attempt < tries:
+                self._log(f"GitHub: upload of {path.name} did not work ({last[:160]}); trying again")
+                if status != 422:
+                    self._sleep(10.0 * attempt)
         raise GitHubError(f"upload of {path.name} failed {tries} times, last: {last}")
 
 
@@ -209,7 +223,7 @@ def _open(url: str, tries: int, sleep: Callable[[float], None], use: Callable):
             request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(request, timeout=120) as response:
                 return use(response)
-        except OSError as error:
+        except NETWORK_ERRORS as error:
             if attempt == tries:
                 raise GitHubError(f"could not download {url}: {error}") from error
             sleep(10.0 * attempt)
@@ -235,6 +249,9 @@ def hash_url(url: str, tries: int = 4, sleep: Callable[[float], None] = time.sle
         for block in iter(lambda: response.read(1 << 20), b""):
             digest.update(block)
             size += len(block)
+        announced = response.headers.get("Content-Length")
+        if announced is not None and announced.isdigit() and int(announced) != size:
+            raise http.client.IncompleteRead(b"", int(announced) - size)  # cut short: try again
         return size, digest.hexdigest()
 
     return _open(url, tries, sleep, use)

@@ -11,6 +11,7 @@ system, install the same versions yourself and name them in VERSATILES and PMTIL
 from __future__ import annotations
 
 import hashlib
+import http.client
 import os
 import platform
 import shutil
@@ -60,8 +61,11 @@ def download(url: str, to: Path, sha256: str | None = None, tries: int = 6, paus
             request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(request, timeout=120) as response, Path(to).open("wb") as out:
                 shutil.copyfileobj(response, out)
+                announced = response.headers.get("Content-Length")
+                if announced is not None and announced.isdigit() and int(announced) != out.tell():
+                    raise OSError(f"the download was cut short at {out.tell()} of {announced} bytes")
             break
-        except OSError as error:
+        except (OSError, http.client.HTTPException) as error:
             if attempt == tries:
                 raise ToolError(f"could not download {url} in {tries} tries: {error}") from error
             print(f"::warning::could not download {url} (try {attempt} of {tries}): {error}", flush=True)

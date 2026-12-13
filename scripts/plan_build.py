@@ -110,6 +110,7 @@ def main() -> None:
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             output.write(f"tag={tag}\n")
             output.write(f"build={'true' if build else 'false'}\n")
+            output.write(f"test={'true' if only is not None else 'false'}\n")
             output.write(f"matrix={json.dumps(matrix, separators=(',', ':'))}\n")
     if not build:
         print(f"plan_build: nothing to build: {reason}")

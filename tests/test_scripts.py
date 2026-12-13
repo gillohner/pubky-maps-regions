@@ -40,6 +40,7 @@ class Hub:
 
     releases: dict = {}
     uploads: list = []
+    deleted: list = []
     fail_uploads_of: set = set()
 
     def __init__(self, repo, token=None, **_):
@@ -47,7 +48,7 @@ class Hub:
 
     @classmethod
     def reset(cls):
-        cls.releases, cls.uploads, cls.fail_uploads_of = {}, [], set()
+        cls.releases, cls.uploads, cls.deleted, cls.fail_uploads_of = {}, [], [], set()
 
     def release_by_tag(self, tag):
         return self.releases.get(tag)
@@ -57,7 +58,7 @@ class Hub:
 
     def create_release(self, tag, target, name, body, prerelease=True):
         self.releases[tag] = {"id": len(self.releases) + 1, "tag_name": tag, "prerelease": prerelease, "draft": False,
-                              "target": target, "body": body, "assets": {}}
+                              "target": target, "name": name, "body": body, "assets": {}}
         return self.releases[tag]
 
     def _by_id(self, release_id):
@@ -77,6 +78,13 @@ class Hub:
         self._by_id(release_id)["assets"][path.name] = asset
         self.uploads.append(path.name)
         return asset
+
+    def delete_asset(self, asset_id):
+        for release in self.releases.values():
+            for name, asset in list(release["assets"].items()):
+                if asset["id"] == asset_id:
+                    del release["assets"][name]
+                    self.deleted.append(name)
 
     def update_release(self, release_id, **fields):
         self._by_id(release_id).update(fields)
@@ -143,7 +151,7 @@ class ScriptsTest(unittest.TestCase):
         self.assertFalse(plan["test"])
         self.assertTrue((self.root / "plan" / "index-v1.json").exists())
         outputs = self.outputs()
-        self.assertEqual((outputs["tag"], outputs["build"]), (plan["tag"], "true"))
+        self.assertEqual((outputs["tag"], outputs["build"], outputs["test"]), (plan["tag"], "true", "false"))
         matrix = json.loads(outputs["matrix"])
         self.assertEqual([entry["chunk"] for entry in matrix], [1, 2, 3])
         self.assertEqual(sorted(",".join(entry["regions"] for entry in matrix).split(",")), sorted(plan["packs"]))
@@ -154,6 +162,7 @@ class ScriptsTest(unittest.TestCase):
         plan = json.loads((self.root / "plan" / "plan.json").read_text())
         self.assertTrue(plan["tag"].endswith("-europe-test"))
         self.assertEqual((plan["packs"], plan["test"]), (["liechtenstein", "switzerland"], True))
+        self.assertEqual(self.outputs()["test"], "true")
         self.assertEqual(len(json.loads(self.outputs()["matrix"])), 2)
 
     def test_a_given_tag_is_used_and_checked(self):
@@ -163,6 +172,8 @@ class ScriptsTest(unittest.TestCase):
         self.assertIn("not a usable release tag", str(code))
         code, _ = self.plan("--regions", "germany")
         self.assertIn("not a region without parts under europe: germany", str(code))
+        code, _ = self.plan("--root", "germany")
+        self.assertIn("germany is a part of europe", str(code))
 
     def test_the_scheduled_build_is_skipped_when_the_planet_did_not_change(self):
         document = support.built_manifest()
@@ -196,7 +207,7 @@ class ScriptsTest(unittest.TestCase):
         plan = json.loads((self.root / "plan" / "plan.json").read_text())
         tag = plan["tag"]
         if upload:
-            code, printed = run(open_release, "--tag", tag, "--target", "abc123")
+            code, printed = run(open_release, "--tag", tag, "--target", "abc123", *(["--test"] if plan["test"] else []))
             self.assertEqual(code, 0, printed)
         for number, ids in enumerate(plan["chunks"], start=1):
             args = ["--regions", ",".join(ids), "--index", self.root / "plan" / "index-v1.json", "--out", self.root / "out",
@@ -218,6 +229,7 @@ class ScriptsTest(unittest.TestCase):
                                            "boundaries-europe.geojson.gz", "regions.unsigned.json"])
         release = Hub.releases[tag]
         self.assertTrue(release["prerelease"])
+        self.assertEqual(release["name"], f"Region packs {tag}")
         self.assertIn("4 regions, 11 files", release["body"])
 
         unsigned = self.root / "out" / "regions.unsigned.json"
@@ -233,6 +245,25 @@ class ScriptsTest(unittest.TestCase):
         self.assertEqual([f["id"] for f in edges["features"]], plan["regions"])
         self.assertEqual(edges["features"][2]["properties"], {"id": "bayern", "name": "Bayern", "parent": "germany"})
         self.assertEqual(edges["features"][2]["geometry"], support.small_index()["features"][4]["geometry"])
+
+    def test_a_test_build_gets_a_release_named_a_test_build(self):
+        plan = self.build("--regions", "liechtenstein,switzerland")
+        self.assertEqual(Hub.releases[plan["tag"]]["name"], f"Test build {plan['tag']}")
+        code, _ = run(open_release, "--tag", plan["tag"], "--target", "abc123")
+        self.assertIn("needs another tag", str(code))
+
+    def test_a_job_that_runs_again_replaces_its_files(self):
+        plan = self.build("--jobs", "1")
+        first = {name: asset["id"] for name, asset in Hub.releases[plan["tag"]]["assets"].items()}
+        code, printed = run(build_packs, "--regions", "berlin,bayern", "--index", self.root / "plan" / "index-v1.json",
+                            "--out", self.root / "out", "--work", self.root / "work", "--upload", "--tag", plan["tag"])
+        self.assertEqual(code, 0, printed)
+        self.assertEqual(sorted(Hub.deleted), ["bayern.landcover-vector.pmtiles", "bayern.osm-vector.pmtiles",
+                                               "berlin.landcover-vector.pmtiles", "berlin.osm-vector.pmtiles"])
+        now = {name: asset["id"] for name, asset in Hub.releases[plan["tag"]]["assets"].items()}
+        self.assertEqual(sorted(now), sorted(first))
+        self.assertNotEqual(now["berlin.osm-vector.pmtiles"], first["berlin.osm-vector.pmtiles"])
+        self.assertEqual(now["switzerland.osm-vector.pmtiles"], first["switzerland.osm-vector.pmtiles"])
 
     def test_a_local_build_keeps_its_files_and_uploads_nothing(self):
         self.build("--regions", "liechtenstein", upload=False)
@@ -262,6 +293,8 @@ class ScriptsTest(unittest.TestCase):
         self.assertIn("::error::berlin:", printed)
         facts = json.loads((self.root / "out" / "packs.json").read_text())["regions"]
         self.assertEqual(sorted(facts), ["bayern", "switzerland"])
+        self.assertEqual([p.name for p in (self.root / "out").iterdir()], ["packs.json"],
+                         "a pack whose upload failed does not stay on the disk")
 
     def test_a_pack_over_the_size_limit_fails_loudly(self):
         with mock.patch.object(cut.check_size, "__defaults__", (200,)):

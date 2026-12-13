@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Opens the pre-release a build uploads into.
 
-Usage: open_release.py --tag <tag> --target <commit> [--repo owner/name]
+Usage: open_release.py --tag <tag> --target <commit> [--test] [--repo owner/name]
 
 Makes the release as a pre-release when it is not there. A release that is published, or that has a
-signed regions.json, is refused: a build never changes files the app may already use. The token is
+signed regions.json, is refused: a build never changes files the app may already use. With --test
+the release is named a test build, which sign_manifest.py signs only as a rehearsal. The token is
 read from GITHUB_TOKEN.
 """
 from __future__ import annotations
@@ -23,11 +24,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--tag", required=True)
     parser.add_argument("--target", required=True)
+    parser.add_argument("--test", action="store_true")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     args = parser.parse_args()
     try:
         hub = github.GitHub(args.repo, github.token_from_environment())
-        release.open_release(hub, args.tag, args.target)
+        release.open_release(hub, args.tag, args.target, args.test)
     except github.GitHubError as error:
         sys.exit(f"open_release: {error}")
 

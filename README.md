@@ -63,7 +63,7 @@ and `PMTILES` to their paths.
 
    The command reads the region out of VersaTiles' planet files over HTTP range requests; the planet
    files (66 GB and 4 GB) are never downloaded. Liechtenstein takes about ten seconds and 5 MB,
-   Switzerland a few minutes and 355 MB. It ends with one line per region:
+   Switzerland about two minutes and 355 MB. It ends with one line per region:
 
    ```text
    1/1 liechtenstein: osm-vector 4.2 MB (143 tiles), landcover-vector 0.4 MB (12 tiles), 9 s

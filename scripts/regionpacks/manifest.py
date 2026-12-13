@@ -21,6 +21,12 @@ UNSIGNED_NAME = "regions.unsigned.json"
 SIGNED_NAME = "regions.json"
 # The kinds of file this format knows; a manifest may name others, which are checked like these.
 REQUIRED_KIND = "tiles"
+# The names of format 1's top level. A build writes exactly these, and only these are signed.
+TOP_LEVEL = ("format", "type", "built", "sources", "boundaries", "world", "regions")
+# The names of the app's update feed, which is signed with the same key and also has "format": 1.
+# A reader of feeds ignores names it does not know, so a manifest that carried these could be handed
+# to the app as an update feed. No manifest may have them.
+RESERVED = ("feed", "app", "channel", "versionCode", "versionName", "minSdk", "apk", "published")
 
 _TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z")
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -166,8 +172,11 @@ def validate(manifest) -> list[str]:
     problems: list[str] = []
     if not isinstance(manifest, dict):
         return ["the manifest is not a JSON object"]
-    if manifest.get("format") != FORMAT or isinstance(manifest.get("format"), bool):
+    if type(manifest.get("format")) is not int or manifest["format"] != FORMAT:
         problems.append(f"format is {manifest.get('format')!r}, not {FORMAT}")
+    for name in RESERVED:
+        if name in manifest:
+            problems.append(f"{name!r} is a name of the app's update feed and must not be in a manifest")
     if manifest.get("type") != TYPE:
         problems.append(f"type is {manifest.get('type')!r}, not {TYPE!r}")
     if not isinstance(manifest.get("built"), str) or not _TIME.fullmatch(manifest["built"]):
@@ -238,8 +247,6 @@ def validate(manifest) -> list[str]:
     for region_id, region in seen.items():
         if "files" not in region and region_id not in has_parts:
             problems.append(f"{region_id}: has neither files nor parts")
-    if not any("files" in region for region in seen.values()):
-        problems.append("no region has files")
 
     if not problems:
         names: dict[str, str] = {}
@@ -251,6 +258,16 @@ def validate(manifest) -> list[str]:
                 problems.append(f"{where}: its file name {name} is also the one of {names[name]}")
             names[name] = where
     return problems
+
+
+def unsignable(manifest: dict) -> list[str]:
+    """Why a valid manifest must still not be signed: it has top-level names a build does not write.
+
+    A reader accepts names it does not know. The signing key is also the app's update key, so it
+    signs only documents whose every top-level name is one of this format.
+    """
+    return [f"{name!r} is not a top-level name of a manifest of format {FORMAT}"
+            for name in manifest if name not in TOP_LEVEL]
 
 
 def parse(document: str) -> dict:

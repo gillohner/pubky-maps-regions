@@ -24,14 +24,30 @@ def check_tag(tag: str) -> str:
     return tag
 
 
-def open_release(github: GitHub, tag: str, target: str, log: Callable[[str], None] = print) -> dict:
+# A test build's release is named so; such a release is never signed for the app.
+TEST_NAME = "Test build"
+
+
+def release_name(tag: str, test: bool) -> str:
+    return f"{TEST_NAME} {tag}" if test else f"Region packs {tag}"
+
+
+def is_test(release: dict) -> bool:
+    return str(release.get("name") or "").startswith(TEST_NAME)
+
+
+def open_release(github: GitHub, tag: str, target: str, test: bool = False,
+                 log: Callable[[str], None] = print) -> dict:
     """The build's pre-release, made when it is not there; a published or signed release is refused."""
     check_tag(tag)
     release = github.release_by_tag(tag)
     if release is None:
-        release = github.create_release(tag, target, f"Region packs {tag}", OPEN_BODY, prerelease=True)
+        release = github.create_release(tag, target, release_name(tag, test), OPEN_BODY, prerelease=True)
         log(f"release {tag}: created as a pre-release")
         return release
+    if is_test(release) != test:
+        raise GitHubError(f"release {tag} is there as a {'test' if is_test(release) else 'full'} build: "
+                          f"a {'test' if test else 'full'} build needs another tag.")
     if not release.get("prerelease") or release.get("draft"):
         raise GitHubError(f"release {tag} is published (or a draft): a build only writes into a pre-release. Use another tag.")
     names = {asset.get("name") for asset in github.assets(release["id"])}
@@ -44,9 +60,15 @@ def open_release(github: GitHub, tag: str, target: str, log: Callable[[str], Non
 
 
 def upload(github: GitHub, release: dict, path: Path, sha256: str | None = None,
-           log: Callable[[str], None] = print) -> dict:
-    """Uploads one file and returns GitHub's record of it."""
+           log: Callable[[str], None] = print, replaces: dict[str, int] | None = None) -> dict:
+    """Uploads one file and returns GitHub's record of it.
+
+    `replaces` is the release's files by name as they were listed before (a build run again): a
+    file of the same name is deleted first, which costs one request instead of a listing.
+    """
     path = Path(path)
+    if replaces and path.name in replaces:
+        github.delete_asset(replaces.pop(path.name))
     kind = "application/json" if path.suffix == ".json" else "application/octet-stream"
     asset = github.upload_asset(release["id"], path, sha256 or sha256_of(path), kind)
     log(f"uploaded {path.name}: {asset['size']} bytes")
