@@ -23,7 +23,7 @@ def weight(region) -> int:
 # With extract sizes: the fixed work of a region in bytes, and what one tile of its bounding box adds
 # (Planetiler writes every tile of the polygon, so a region of open sea is mostly tiles, not data).
 REGION_OVERHEAD_BYTES = 20_000_000
-BYTES_PER_BBOX_TILE = 100
+BYTES_PER_BBOX_TILE = 5  # Svalbard: 3.6 million tiles of sea in 26 s, as long as 20 MB of download
 
 
 def extract_weights(packs: list, sizes: dict[str, int]) -> dict[str, int]:
