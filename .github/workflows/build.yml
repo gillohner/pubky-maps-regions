@@ -1,0 +1,179 @@
+name: build
+# Builds the region packs of one continent and publishes them as the files of a pre-release.
+#
+#   plan    downloads Geofabrik's index once, picks the regions, splits them over the jobs and opens
+#           the pre-release (scripts/plan_build.py, scripts/open_release.py)
+#   packs   one job per list of regions: each region's two packs are cut from VersaTiles' planet
+#           files over range requests, checked, uploaded and deleted before the next region
+#           (scripts/build_packs.py)
+#   finish  the world pack, the boundaries file and regions.unsigned.json, compared with the
+#           release's files before it is uploaded (scripts/build_finish.py); then a signing
+#           rehearsal with a key made for this run only
+#
+# The build holds no signing key. The app uses a release once regions.json, the signed manifest, is
+# added to it on the machine that holds the key (scripts/sign_manifest.py), and the release is
+# published. Until then the release stays a pre-release.
+#
+# Runs on the 3rd of each month, and by hand. The monthly run builds nothing while the newest build
+# already holds the planet files' current build. A run by hand with `regions` is a test build of
+# only those regions.
+on:
+  schedule:
+    - cron: "23 4 3 * *"
+  workflow_dispatch:
+    inputs:
+      continent:
+        description: "Continent: its id in Geofabrik's index"
+        default: europe
+        required: true
+      regions:
+        description: "Test build: only these region ids, comma-separated (liechtenstein,switzerland)"
+        default: ""
+        required: false
+      tag:
+        description: "Release tag (default: <date>-<continent>, with regions <date>-<continent>-test)"
+        default: ""
+        required: false
+concurrency:
+  # One build per continent and kind at a time: two would write into the same release.
+  group: build-${{ inputs.continent || 'europe' }}-${{ inputs.regions != '' && 'test' || 'full' }}-${{ inputs.tag }}
+  cancel-in-progress: false
+permissions: {}
+env:
+  # How many jobs cut packs. Eight run at a time (max-parallel below).
+  JOBS: "16"
+jobs:
+  plan:
+    # The monthly run is for this repository only, not for forks.
+    if: github.event_name != 'schedule' || github.repository == 'gillohner/pubky-maps-regions'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write # opens the pre-release
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      build: ${{ steps.plan.outputs.build }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: plan the build
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          CONTINENT: ${{ inputs.continent || 'europe' }}
+          REGIONS: ${{ inputs.regions }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          args=(--out plan --work "$RUNNER_TEMP/work" --root "$CONTINENT" --regions "$REGIONS" --tag "$TAG" --jobs "$JOBS")
+          if [ "$EVENT" = schedule ]; then args+=(--skip-if-current); fi
+          python3 -I scripts/plan_build.py "${args[@]}"
+      - name: open the pre-release
+        if: steps.plan.outputs.build == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: python3 -I scripts/open_release.py --tag "$TAG" --target "$GITHUB_SHA"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plan
+          path: plan/
+          if-no-files-found: error
+          retention-days: 14
+
+  packs:
+    name: packs ${{ matrix.chunk }}
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    # A job may run six hours. The largest list of Europe takes well under one.
+    timeout-minutes: 350
+    permissions:
+      contents: write # uploads the packs to the pre-release
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: plan
+      - name: cut, check and upload the packs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          REGIONS: ${{ matrix.regions }}
+          CHUNK: ${{ matrix.chunk }}
+        run: |
+          df -h --output=avail,target / | tail -1
+          python3 -I scripts/build_packs.py --regions "$REGIONS" --index plan/index-v1.json \
+            --out "$RUNNER_TEMP/out" --work "$RUNNER_TEMP/work" --facts "facts/packs-$CHUNK.json" \
+            --upload --tag "$TAG"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: facts-${{ matrix.chunk }}
+          path: facts/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  finish:
+    needs: [plan, packs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write # uploads the world pack, the boundaries and the unsigned manifest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: plan
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: facts-*
+          path: facts
+          merge-multiple: true
+      - name: world pack, boundaries and the unsigned manifest
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I scripts/build_finish.py --plan plan --facts facts --out "$RUNNER_TEMP/out" \
+            --work "$RUNNER_TEMP/work" --upload
+      - name: check the published manifest
+        # Reads regions.unsigned.json back from the release, as the signing machine and a mirror do.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          python3 -I scripts/verify_manifest.py --unsigned --release "$TAG" --repo "$GITHUB_REPOSITORY" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/regions.unsigned.json"
+      - name: rehearse signing with a throwaway key
+        # Proves that this release can be signed and that the signed file verifies. The key is made
+        # here and thrown away, and the signed file is not uploaded: the real key is not in CI.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes -r requirements-ci.txt
+          rehearsal="$RUNNER_TEMP/rehearsal"
+          mkdir "$rehearsal"
+          (umask 077 && openssl genpkey -algorithm ed25519 -out "$rehearsal/throwaway.pem")
+          openssl pkey -in "$rehearsal/throwaway.pem" -pubout -outform DER | tail -c 32 | base64 -w0 > "$rehearsal/throwaway.pub"
+          "$RUNNER_TEMP/venv/bin/python" -I scripts/sign_manifest.py --key "$rehearsal/throwaway.pem" \
+            --public-key "$rehearsal/throwaway.pub" --release "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --out "$rehearsal/regions.json" > "$rehearsal/sign.log"
+          grep -v '^  gh release' "$rehearsal/sign.log"
+          "$RUNNER_TEMP/venv/bin/python" -I scripts/verify_manifest.py "$rehearsal/regions.json" \
+            --public-key "$rehearsal/throwaway.pub" --release "$TAG" --repo "$GITHUB_REPOSITORY"
+          rm -rf "$rehearsal"
