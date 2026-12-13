@@ -209,6 +209,32 @@ class ToolsTest(unittest.TestCase):
             self.assertEqual(tools.download(source.as_uri(), Path(folder) / "copy", tools.sha256_of(source)).read_bytes(),
                              b"not the tool")
 
+    def test_a_server_that_cannot_be_reached_is_tried_for_minutes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "index-v1.json"
+            source.write_bytes(b"{}")
+            failures = [OSError(101, "Network is unreachable")] * 3
+            real = tools.urllib.request.urlopen
+
+            def flaky(request, timeout):
+                if failures:
+                    raise failures.pop()
+                return real(request, timeout=timeout)
+
+            with mock.patch.object(tools.urllib.request, "urlopen", flaky), mock.patch.object(tools, "sleep") as slept, \
+                    mock.patch("builtins.print") as printed:
+                tools.download(source.as_uri(), Path(folder) / "copy")
+            self.assertEqual((Path(folder) / "copy").read_bytes(), b"{}")
+            self.assertEqual([call.args[0] for call in slept.call_args_list], [10.0, 20.0, 40.0])
+            self.assertEqual(printed.call_count, 3)
+
+            with mock.patch.object(tools.urllib.request, "urlopen", side_effect=OSError(101, "Network is unreachable")), \
+                    mock.patch.object(tools, "sleep") as slept, mock.patch("builtins.print"):
+                with self.assertRaises(tools.ToolError) as raised:
+                    tools.download("https://download.example/index-v1.json", Path(folder) / "copy")
+            self.assertIn("in 6 tries", str(raised.exception))
+            self.assertEqual(sum(call.args[0] for call in slept.call_args_list), 10 + 20 + 40 + 60 + 60)
+
     def test_pins_are_full_checksums_of_release_files(self):
         for name, pin in tools.PINNED.items():
             self.assertRegex(pin["sha256"], r"^[0-9a-f]{64}$", name)

@@ -50,8 +50,11 @@ def sha256_of(path: Path) -> str:
     return digest.hexdigest()
 
 
-def download(url: str, to: Path, sha256: str | None = None, tries: int = 4, pause: float = 5.0) -> Path:
-    """Downloads url to the file; with sha256, a file that differs is refused."""
+sleep = time.sleep  # the pause between two tries; a name of its own so tests can replace it
+
+
+def download(url: str, to: Path, sha256: str | None = None, tries: int = 6, pause: float = 10.0) -> Path:
+    """Downloads url to the file, trying for about three minutes; with sha256, a file that differs is refused."""
     for attempt in range(1, tries + 1):
         try:
             request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
@@ -60,8 +63,9 @@ def download(url: str, to: Path, sha256: str | None = None, tries: int = 4, paus
             break
         except OSError as error:
             if attempt == tries:
-                raise ToolError(f"could not download {url}: {error}") from error
-            time.sleep(pause * attempt)
+                raise ToolError(f"could not download {url} in {tries} tries: {error}") from error
+            print(f"::warning::could not download {url} (try {attempt} of {tries}): {error}", flush=True)
+            sleep(min(pause * 2 ** (attempt - 1), 60.0))
     if sha256 is not None:
         found = sha256_of(to)
         if found != sha256:
