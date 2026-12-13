@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""Opens the pre-release a build uploads into.
+
+Usage: open_release.py --tag <tag> --target <commit> [--repo owner/name]
+
+Makes the release as a pre-release when it is not there. A release that is published, or that has a
+signed regions.json, is refused: a build never changes files the app may already use. The token is
+read from GITHUB_TOKEN.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from regionpacks import github, release  # noqa: E402
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--tag", required=True)
+    parser.add_argument("--target", required=True)
+    parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
+    args = parser.parse_args()
+    try:
+        hub = github.GitHub(args.repo, github.token_from_environment())
+        release.open_release(hub, args.tag, args.target)
+    except github.GitHubError as error:
+        sys.exit(f"open_release: {error}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,134 @@
+"""What the pipeline does with a build's release: open it, upload to it, compare it with a manifest."""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Callable
+
+from . import manifest as manifests
+from .github import GitHub, GitHubError, digest_sha256
+from .tools import sha256_of
+
+# Tags name a build: "2026-12-13-europe". They are part of every file's address.
+TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+
+OPEN_BODY = (
+    "Region packs for Pubky Maps, built by this repository's `build` workflow.\n\n"
+    "This build is still running. The app uses a build once it has `regions.json`, the signed manifest.\n"
+)
+
+
+def check_tag(tag: str) -> str:
+    if not TAG.fullmatch(tag) or tag in ("latest",):
+        raise GitHubError(f"not a usable release tag: {tag!r} (letters, digits, '.', '_' and '-')")
+    return tag
+
+
+def open_release(github: GitHub, tag: str, target: str, log: Callable[[str], None] = print) -> dict:
+    """The build's pre-release, made when it is not there; a published or signed release is refused."""
+    check_tag(tag)
+    release = github.release_by_tag(tag)
+    if release is None:
+        release = github.create_release(tag, target, f"Region packs {tag}", OPEN_BODY, prerelease=True)
+        log(f"release {tag}: created as a pre-release")
+        return release
+    if not release.get("prerelease") or release.get("draft"):
+        raise GitHubError(f"release {tag} is published (or a draft): a build only writes into a pre-release. Use another tag.")
+    names = {asset.get("name") for asset in github.assets(release["id"])}
+    if manifests.SIGNED_NAME in names:
+        raise GitHubError(
+            f"release {tag} has a signed {manifests.SIGNED_NAME}: new packs would no longer match it. Use another tag."
+        )
+    log(f"release {tag}: there already, a pre-release with {len(names)} files; files of the same name are replaced")
+    return release
+
+
+def upload(github: GitHub, release: dict, path: Path, sha256: str | None = None,
+           log: Callable[[str], None] = print) -> dict:
+    """Uploads one file and returns GitHub's record of it."""
+    path = Path(path)
+    kind = "application/json" if path.suffix == ".json" else "application/octet-stream"
+    asset = github.upload_asset(release["id"], path, sha256 or sha256_of(path), kind)
+    log(f"uploaded {path.name}: {asset['size']} bytes")
+    return asset
+
+
+def compare(manifest: dict, assets: list[dict], repo: str, tag: str,
+            hash_url: Callable[[str], tuple[int, str]]) -> tuple[list[str], list[str]]:
+    """Compares a manifest with the files of its release: (what is wrong, what else was noticed).
+
+    Each file the manifest names must be a file of the release, at the release's address, with the
+    manifest's size and SHA-256. The SHA-256 is the one GitHub computed when the file was uploaded
+    (`digest`). For a file without one, the file is read from its address and hashed here.
+    """
+    problems: list[str] = []
+    notes: list[str] = []
+    by_name = {asset.get("name"): asset for asset in assets}
+    named: set[str] = set()
+    hashed = 0
+    for where, entry in manifests.files_of(manifest):
+        name = manifests.file_name(entry["url"])
+        named.add(name)
+        if entry["url"] != manifests.release_url(repo, tag, name):
+            problems.append(f"{where}: {entry['url']} is not a file of release {tag} of {repo}")
+            continue
+        asset = by_name.get(name)
+        if asset is None:
+            problems.append(f"{where}: the release has no file {name}")
+            continue
+        if asset.get("state") != "uploaded":
+            problems.append(f"{where}: {name} is not fully uploaded (state {asset.get('state')})")
+            continue
+        if asset.get("size") != entry["size"]:
+            problems.append(f"{where}: {name} is {asset.get('size')} bytes in the release, {entry['size']} in the manifest")
+            continue
+        stored = digest_sha256(asset)
+        if stored is None:
+            size, stored = hash_url(entry["url"])
+            hashed += 1
+            if size != entry["size"]:
+                problems.append(f"{where}: {name} downloads as {size} bytes, {entry['size']} in the manifest")
+                continue
+        if stored != entry["sha256"]:
+            problems.append(f"{where}: {name} has SHA-256 {stored} in the release, {entry['sha256']} in the manifest")
+    if hashed:
+        notes.append(f"{hashed} files had no SHA-256 from GitHub and were downloaded and hashed")
+    extra = sorted(name for name in by_name
+                   if name not in named and name not in (manifests.UNSIGNED_NAME, manifests.SIGNED_NAME))
+    if extra:
+        notes.append(f"{len(extra)} files of the release are not in the manifest: {', '.join(extra[:8])}"
+                     + (" ..." if len(extra) > 8 else ""))
+    return problems, notes
+
+
+def totals(manifest: dict) -> dict:
+    """Numbers for people: how many packs and files, their total size, the largest file."""
+    files = manifests.files_of(manifest)
+    largest_where, largest = max(files, key=lambda item: item[1]["size"])
+    return {
+        "regions": sum(1 for region in manifest["regions"] if "files" in region),
+        "headings": sum(1 for region in manifest["regions"] if "files" not in region),
+        "files": len(files),
+        "bytes": sum(entry["size"] for _, entry in files),
+        "largest": {"file": manifests.file_name(largest["url"]), "bytes": largest["size"], "where": largest_where},
+    }
+
+
+def describe(manifest: dict) -> str:
+    """The release's text once its manifest is written; true before and after signing."""
+    numbers = totals(manifest)
+    osm = manifest["sources"]["osm-vector"]
+    cover = manifest["sources"]["landcover-vector"]
+    return (
+        "Region packs for Pubky Maps, built by this repository's `build` workflow.\n\n"
+        f"- {numbers['regions']} regions, {numbers['files']} files, {numbers['bytes'] / 1e9:.2f} GB; "
+        f"the largest is `{numbers['largest']['file']}` ({numbers['largest']['bytes'] / 1e6:.1f} MB).\n"
+        f"- Map: VersaTiles `osm-vector` built {osm['release']} from OpenStreetMap data of {osm['data'][:10]} "
+        f"({osm['schema']}), zoom 0 to 14.\n"
+        f"- Land cover: VersaTiles `landcover-vector` built {cover['release']} ({cover['schema']}), zoom 0 to 10.\n"
+        f"- Region boundaries: Geofabrik's index of {manifest['sources']['boundaries']['release']}.\n\n"
+        "`regions.unsigned.json` lists every file with its size and SHA-256. The app uses a build once it has "
+        "`regions.json`, the same manifest signed.\n\n"
+        "Map data © OpenStreetMap contributors, Open Database License. Land cover © ESA WorldCover project 2021 / "
+        "Contains modified Copernicus Sentinel data (2021) processed by ESA WorldCover consortium, CC BY 4.0.\n"
+    )
