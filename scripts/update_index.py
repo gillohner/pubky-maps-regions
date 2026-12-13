@@ -9,6 +9,9 @@ Usage: update_index.py            download the index, say what changed, write da
        update_index.py --check    only say what changed; writes nothing, never fails for a
                                   server that cannot be reached (the build's plan job runs this)
 
+A live index that differs only in details no build reads (its download addresses) counts as the
+same, and nothing is written.
+
 A changed region list matters to the app: a region whose id is gone can no longer be updated.
 Commit the refreshed files; the next build uses them.
 """
@@ -40,6 +43,8 @@ def changes(old: geofabrik.Index, new: geofabrik.Index) -> list[str]:
             found.append(f"{region_id} is now named {after.name} (was {before.name})")
         if before.parent != after.parent:
             found.append(f"{region_id} is now under {after.parent} (was {before.parent})")
+        if sorted(before.special) != sorted(after.special):
+            found.append(f"{region_id} has other overlapping extras: {', '.join(after.special) or 'none'}")
         if before.geometry != after.geometry:
             polygons += 1
     if polygons:
@@ -71,7 +76,12 @@ def main() -> None:
         except (geofabrik.GeofabrikError, ValueError) as error:
             sys.exit(f"update_index: the downloaded index cannot be used: {error}")
         found = changes(old, new) if old is not None else [f"{len(new.regions)} regions"]
-        for line in found or ["only names of files or other details changed"]:
+        if not found:
+            # Geofabrik's file also changes in details no build reads, such as its download addresses.
+            print(f"update_index: the copy of {info['fetched']} has Geofabrik's regions as they are now: "
+                  "the same ids, names, parents and polygons")
+            return
+        for line in found:
             print(f"update_index: {line}")
         if args.check:
             print(f"::warning::Geofabrik's index changed since the copy of {info['fetched'] if info else 'never'} "

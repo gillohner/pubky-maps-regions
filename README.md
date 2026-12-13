@@ -4,7 +4,8 @@ Offline region packs for [Pubky Maps](https://github.com/gillohner/pubky-maps), 
 that builds them. A pack is the map of one region (a country, or a part of a large one) as files the
 app downloads once and then reads without a connection.
 
-Status: the pipeline builds Europe. The packs are the files of this repository's
+Status: the pipeline builds Europe: 218 regions, 26.7 GB in all, half of them under 72 MB, the
+largest (Sweden) 1.2 GB. The packs are the files of this repository's
 [releases](https://github.com/gillohner/pubky-maps-regions/releases).
 
 ## What a release holds

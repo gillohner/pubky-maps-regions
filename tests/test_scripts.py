@@ -227,6 +227,16 @@ class ScriptsTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("the copy of 2026-12-01 is Geofabrik's index as it is now", printed)
 
+        self.live["features"][1]["properties"]["urls"] = {"pbf": "https://example.org/moved/switzerland.osm.pbf"}
+        before = self.index_file.read_bytes()
+        for args in (["--check"], []):
+            code, printed = run(update_index, *args)
+            self.assertEqual(code, 0)
+            self.assertIn("has Geofabrik's regions as they are now", printed)
+            self.assertNotIn("::warning::", printed)
+            self.assertEqual(self.index_file.read_bytes(), before, "details no build reads change nothing")
+
+        self.live["features"][0]["properties"]["special_regions"] = ["alps", "dach"]
         self.live["features"][1]["properties"]["name"] = "Schweiz"
         self.live["features"] = [f for f in self.live["features"] if f["properties"]["id"] != "liechtenstein"]
         self.live["features"].append(support.feature("sachsen", "Sachsen", "germany", support.square(11.8, 50.1, 15.1, 51.7)))
@@ -236,7 +246,8 @@ class ScriptsTest(unittest.TestCase):
         self.assertEqual(code, 0)
         for line in ("new region sachsen (Sachsen) under germany", "region liechtenstein (Liechtenstein) is gone",
                      "switzerland is now named Schweiz (was Switzerland)", "1 regions have another polygon",
-                     "::warning::Geofabrik's index changed since the copy of 2026-12-01 (4 differences)"):
+                     "europe has other overlapping extras: alps, dach",
+                     "::warning::Geofabrik's index changed since the copy of 2026-12-01 (5 differences)"):
             self.assertIn(line, printed)
         self.assertEqual(self.index_file.read_bytes(), before, "--check writes nothing")
 

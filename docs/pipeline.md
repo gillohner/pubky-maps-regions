@@ -46,6 +46,10 @@ The workflow [`build.yml`](../.github/workflows/build.yml) has three kinds of jo
      against the real release, then `scripts/verify_manifest.py` on the result. The key and the
      signed file are thrown away.
 
+The first build of Europe (218 regions, 439 files, 26.7 GB) took 57 minutes. A job took between 7
+and 29 minutes; the longest cut Svalbard and Jan Mayen, whose bounding box is 5.8 million tiles of
+mostly open sea.
+
 ### When something fails
 
 - **A range request fails:** `versatiles` tries it again by itself, up to 32 times. A cut that still
