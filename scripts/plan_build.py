@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Plans a build: which regions, in which jobs, into which release.
 
-Downloads Geofabrik's index once (every job of the build then uses this copy), picks the regions,
-splits them over the jobs and writes the plan. In the workflow it also writes the job matrix to
-$GITHUB_OUTPUT.
+Takes the repository's copy of Geofabrik's index (data/geofabrik-index-v1.json; every job of the
+build then uses it), picks the regions, splits them over the jobs and writes the plan. In the
+workflow it also writes the job matrix to $GITHUB_OUTPUT.
 
 Usage: plan_build.py --out <dir> [--root europe] [--regions id,id] [--tag <tag>] [--jobs 16]
                      [--repo owner/name] [--skip-if-current] [--work <dir>]
@@ -24,6 +24,7 @@ import datetime
 import json
 import os
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -78,7 +79,12 @@ def main() -> None:
     only = [region.strip() for region in args.regions.replace(" ", ",").split(",") if region.strip()] or None
     try:
         tag = release.check_tag(args.tag.strip() or plan.default_tag(today, root.replace("/", "-"), only is not None))
-        index_file = tools.download(geofabrik.INDEX_URL, out / "index-v1.json")
+        info = geofabrik.snapshot_info()
+        if info is None or tools.sha256_of(geofabrik.SNAPSHOT) != info["sha256"]:
+            sys.exit(f"plan_build: {geofabrik.SNAPSHOT} is missing or is not the file its info names; "
+                     "run scripts/update_index.py")
+        index_file = out / "index-v1.json"
+        shutil.copyfile(geofabrik.SNAPSHOT, index_file)
         index = geofabrik.Index.read(index_file)
         listed, packs = index.selection(root, only)
         build, reason = True, ""
@@ -99,7 +105,7 @@ def main() -> None:
         "root": root,
         "tag": tag,
         "test": only is not None,
-        "index_date": today,
+        "index_date": info["fetched"],
         "regions": [region.id for region in listed],
         "packs": [region.id for region in packs],
         "chunks": chunks,

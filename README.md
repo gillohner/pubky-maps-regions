@@ -36,7 +36,8 @@ Status: the pipeline builds Europe. The packs are the files of this repository's
   [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 - **Region list and boundaries:** [Geofabrik](https://download.geofabrik.de/)'s index of extracts,
   `index-v1.json`. The polygons are Geofabrik's. Geofabrik gives its data as
-  © Geofabrik GmbH and OpenStreetMap contributors, ODbL 1.0.
+  © Geofabrik GmbH and OpenStreetMap contributors, ODbL 1.0. Builds read the copy of the index in
+  [`data/`](data/), which is that data and not under this repository's code licence.
 
 The pipeline changes no map data: it selects tiles and stores them with gzip instead of brotli.
 Each release names the planet build and the date of the OpenStreetMap data it holds.
@@ -107,6 +108,7 @@ In the app, add the address of the mirror's `regions.json` to the region servers
 | --- | --- |
 | `scripts/` | The pipeline's commands; each prints its usage with `--help` |
 | `scripts/regionpacks/` | Their shared code: region list, cutting, manifest, GitHub releases |
+| `data/` | The copy of Geofabrik's index that builds read, and when it was fetched |
 | `tests/` | Unit tests: `python3 -m unittest discover -s tests` (needs `cryptography`) |
 | `.github/workflows/build.yml` | Builds a continent's packs into a pre-release, monthly and by hand |
 | `.github/workflows/test.yml` | Runs the tests on every pull request |

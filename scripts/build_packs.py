@@ -8,7 +8,7 @@ the file (PMTiles 3, gzip, zooms, under 2 GiB) and hash it.
 Usage: build_packs.py --regions id,id --out <dir> [--index index-v1.json] [--work <dir>]
                       [--facts <file>] [--upload --tag <tag> [--repo owner/name]]
 
-Without --index, the index is downloaded from download.geofabrik.de. Without --upload, the packs
+Without --index, the repository's copy of Geofabrik's index is read. Without --upload, the packs
 stay in --out. With --upload, each pack is uploaded to the release and deleted here before the next
 one is cut, so the disk never holds more than one region.
 
@@ -49,8 +49,7 @@ def main() -> None:
     work.mkdir(parents=True, exist_ok=True)
     ids = [region.strip() for region in args.regions.replace(" ", ",").split(",") if region.strip()]
     try:
-        index_file = Path(args.index) if args.index else tools.download(geofabrik.INDEX_URL, work / "index-v1.json")
-        index = geofabrik.Index.read(index_file)
+        index = geofabrik.Index.read(Path(args.index) if args.index else geofabrik.SNAPSHOT)
         regions = [index.get(region_id) for region_id in dict.fromkeys(ids)]
         versatiles = tools.tool("versatiles", work / "tools")
         pmtiles_tool = tools.tool("pmtiles", work / "tools")

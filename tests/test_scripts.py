@@ -5,7 +5,6 @@ import importlib
 import io
 import json
 import os
-import shutil
 import sys
 import tempfile
 import unittest
@@ -15,7 +14,9 @@ from unittest import mock
 import support
 from regionpacks import cut, geofabrik, github, manifest, tools
 
+REAL_SNAPSHOT, REAL_INFO = geofabrik.SNAPSHOT, geofabrik.SNAPSHOT_INFO
 list_regions = importlib.import_module("list_regions")
+update_index = importlib.import_module("update_index")
 plan_build = importlib.import_module("plan_build")
 build_packs = importlib.import_module("build_packs")
 build_finish = importlib.import_module("build_finish")
@@ -101,9 +102,16 @@ class ScriptsTest(unittest.TestCase):
         self.index_file.write_text(json.dumps(support.small_index()), encoding="utf-8")
         Hub.reset()
 
+        self.info_file = self.root / "source-index.info.json"
+        self.info_file.write_text(json.dumps({"url": geofabrik.INDEX_URL, "fetched": "2026-12-01", "bytes": 1,
+                                              "sha256": tools.sha256_of(self.index_file)}))
+        self.live = support.small_index()
+
         def download(url, to, sha256=None, **_):
             assert url == geofabrik.INDEX_URL, url
-            shutil.copyfile(self.index_file, to)
+            if self.live is None:
+                raise tools.ToolError(f"could not download {url} in 2 tries: Network is unreachable")
+            Path(to).write_text(json.dumps(self.live), encoding="utf-8")
             return Path(to)
 
         self.output = self.root / "github-output"
@@ -111,6 +119,8 @@ class ScriptsTest(unittest.TestCase):
             mock.patch.dict(os.environ, {"VERSATILES": str(versatiles), "PMTILES": str(pmtiles),
                                          "GITHUB_OUTPUT": str(self.output), "GITHUB_REPOSITORY": support.REPO}),
             mock.patch.object(tools, "download", download),
+            mock.patch.object(geofabrik, "SNAPSHOT", self.index_file),
+            mock.patch.object(geofabrik, "SNAPSHOT_INFO", self.info_file),
             mock.patch.object(github, "GitHub", Hub),
             mock.patch.object(cut, "sleep"),
         ):
@@ -200,6 +210,75 @@ class ScriptsTest(unittest.TestCase):
         self.plan("--skip-if-current")
         self.assertEqual(self.outputs()["build"], "true")
 
+    def test_the_plan_reads_the_repositorys_copy_and_never_the_server(self):
+        self.live = None
+        code, printed = self.plan()
+        self.assertEqual(code, 0, printed)
+        self.assertEqual(json.loads((self.root / "plan" / "plan.json").read_text())["index_date"], "2026-12-01")
+        self.assertEqual((self.root / "plan" / "index-v1.json").read_bytes(), self.index_file.read_bytes())
+        self.index_file.write_text(json.dumps(support.small_index()) + " ")
+        code, _ = self.plan()
+        self.assertIn("is not the file its info names", str(code))
+
+    # update_index
+
+    def test_the_copy_is_compared_with_the_live_index(self):
+        code, printed = run(update_index, "--check")
+        self.assertEqual(code, 0)
+        self.assertIn("the copy of 2026-12-01 is Geofabrik's index as it is now", printed)
+
+        self.live["features"][1]["properties"]["name"] = "Schweiz"
+        self.live["features"] = [f for f in self.live["features"] if f["properties"]["id"] != "liechtenstein"]
+        self.live["features"].append(support.feature("sachsen", "Sachsen", "germany", support.square(11.8, 50.1, 15.1, 51.7)))
+        self.live["features"][4]["geometry"] = support.square(8.9, 47.2, 13.9, 50.7)
+        before = self.index_file.read_bytes()
+        code, printed = run(update_index, "--check")
+        self.assertEqual(code, 0)
+        for line in ("new region sachsen (Sachsen) under germany", "region liechtenstein (Liechtenstein) is gone",
+                     "switzerland is now named Schweiz (was Switzerland)", "1 regions have another polygon",
+                     "::warning::Geofabrik's index changed since the copy of 2026-12-01 (4 differences)"):
+            self.assertIn(line, printed)
+        self.assertEqual(self.index_file.read_bytes(), before, "--check writes nothing")
+
+        code, printed = run(update_index)
+        self.assertEqual(code, 0, printed)
+        info = json.loads(self.info_file.read_text())
+        self.assertEqual(info["sha256"], tools.sha256_of(self.index_file))
+        self.assertRegex(info["fetched"], r"^\d{4}-\d{2}-\d{2}$")
+        self.assertNotEqual(info["fetched"], "2026-12-01")
+        self.assertIn("sachsen", geofabrik.Index.read(self.index_file).regions)
+        code, printed = self.plan()
+        self.assertEqual(code, 0, printed)
+
+    def test_a_server_that_cannot_be_reached_only_fails_a_refresh(self):
+        self.live = None
+        code, printed = run(update_index, "--check")
+        self.assertEqual(code, 0)
+        self.assertIn("could not be read, nothing compared", printed)
+        code, _ = run(update_index)
+        self.assertIn("could not download", str(code))
+
+    def test_a_live_index_that_cannot_be_used_is_not_written(self):
+        self.live = {"type": "FeatureCollection", "features": [{"properties": {"id": "Bad Id"}}]}
+        before = self.index_file.read_bytes()
+        code, _ = run(update_index)
+        self.assertIn("cannot be used", str(code))
+        self.assertEqual(self.index_file.read_bytes(), before)
+
+    def test_the_repository_has_a_copy_that_matches_its_info(self):
+        for patch in (mock.patch.object(geofabrik, "SNAPSHOT", REAL_SNAPSHOT), mock.patch.object(geofabrik, "SNAPSHOT_INFO", REAL_INFO)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        info = geofabrik.snapshot_info()
+        self.assertEqual(info["sha256"], tools.sha256_of(REAL_SNAPSHOT))
+        self.assertEqual(info["bytes"], REAL_SNAPSHOT.stat().st_size)
+        listed, packs = geofabrik.Index.read(REAL_SNAPSHOT).selection("europe")
+        self.assertGreater(len(packs), 200)
+        self.assertEqual(listed[0].id, "europe")
+        self.assertIn("switzerland", {region.id for region in packs})
+        self.assertNotIn("alps", {region.id for region in listed})
+        self.assertIn("germany", {region.id for region in listed} - {region.id for region in packs})
+
     # open_release, build_packs, build_finish
 
     def build(self, *plan_args, upload=True):
@@ -239,7 +318,7 @@ class ScriptsTest(unittest.TestCase):
         self.assertEqual([r["id"] for r in document["regions"]], plan["regions"])
         self.assertTrue(all(entry["url"].startswith(f"https://github.com/{support.REPO}/releases/download/{tag}/")
                             for _, entry in manifest.files_of(document)))
-        self.assertEqual(document["sources"]["boundaries"]["release"], plan["index_date"])
+        self.assertEqual(document["sources"]["boundaries"]["release"], "2026-12-01", "the day the copy was fetched")
 
         edges = json.loads(gzip.decompress((self.root / "out" / "boundaries-europe.geojson.gz").read_bytes()))
         self.assertEqual([f["id"] for f in edges["features"]], plan["regions"])

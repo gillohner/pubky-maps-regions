@@ -14,6 +14,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 INDEX_URL = "https://download.geofabrik.de/index-v1.json"
+# The repository's copy of the index, which builds read, and when and from where it was fetched
+# (scripts/update_index.py refreshes both).
+SNAPSHOT = Path(__file__).resolve().parent.parent.parent / "data" / "geofabrik-index-v1.json"
+SNAPSHOT_INFO = SNAPSHOT.with_name("geofabrik-index-v1.info.json")
 # Ids as Geofabrik writes them: "switzerland", "baden-wuerttemberg", "us/california".
 ID = re.compile(r"[a-z0-9]+(?:[-/][a-z0-9]+)*")
 # Web Mercator ends here; tiles do not exist beyond it.
@@ -45,6 +49,13 @@ class Region:
             "properties": {"id": self.id, "name": self.name, "parent": self.parent},
             "geometry": self.geometry,
         }
+
+
+def snapshot_info() -> dict | None:
+    """The facts of the repository's copy of the index: url, fetched (a date), bytes, sha256."""
+    if not SNAPSHOT_INFO.exists():
+        return None
+    return json.loads(SNAPSHOT_INFO.read_text(encoding="utf-8"))
 
 
 def bbox_of(geometry: dict) -> tuple[float, float, float, float]:

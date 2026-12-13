@@ -6,26 +6,22 @@ continent) is a heading: the app lists it and offers its parts.
 
 Usage: list_regions.py [--root europe] [--index index-v1.json] [--json]
 
-Without --index, the index is downloaded from download.geofabrik.de (one request).
+Without --index, the repository's copy of the index is read (data/geofabrik-index-v1.json).
 """
 from __future__ import annotations
 
 import argparse
 import json
 import sys
-import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from regionpacks import geofabrik, tools  # noqa: E402
+from regionpacks import geofabrik  # noqa: E402
 
 
 def read_index(path: str | None) -> geofabrik.Index:
-    if path:
-        return geofabrik.Index.read(Path(path))
-    with tempfile.TemporaryDirectory() as folder:
-        return geofabrik.Index.read(tools.download(geofabrik.INDEX_URL, Path(folder) / "index-v1.json"))
+    return geofabrik.Index.read(Path(path) if path else geofabrik.SNAPSHOT)
 
 
 def main() -> None:
@@ -37,7 +33,7 @@ def main() -> None:
     try:
         index = read_index(args.index)
         listed, packs = index.selection(args.root)
-    except (geofabrik.GeofabrikError, tools.ToolError, OSError, ValueError) as error:
+    except (geofabrik.GeofabrikError, OSError, ValueError) as error:
         sys.exit(f"list_regions: {error}")
     pack_ids = {region.id for region in packs}
     if args.json:

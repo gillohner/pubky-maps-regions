@@ -1,8 +1,8 @@
 name: build
 # Builds the region packs of one continent and publishes them as the files of a pre-release.
 #
-#   plan    downloads Geofabrik's index once, picks the regions, splits them over the jobs and opens
-#           the pre-release (scripts/plan_build.py, scripts/open_release.py)
+#   plan    picks the regions from the repository's copy of Geofabrik's index, splits them over
+#           the jobs and opens the pre-release (scripts/plan_build.py, scripts/open_release.py)
 #   packs   one job per list of regions: each region's two packs are cut from VersaTiles' planet
 #           files over range requests, checked, uploaded and deleted before the next region
 #           (scripts/build_packs.py)
@@ -24,6 +24,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/build.yml
+      - data/**
       - scripts/**
       - requirements-ci.txt
   schedule:
@@ -103,6 +104,10 @@ jobs:
           args=(--out plan --work "$RUNNER_TEMP/work" --root "$CONTINENT" --regions "$REGIONS" --tag "$TAG" --jobs "$JOBS")
           if [ "$EVENT" = schedule ]; then args+=(--skip-if-current); fi
           python3 -I scripts/plan_build.py "${args[@]}"
+      - name: compare the repository's copy of Geofabrik's index with the live one
+        # Only a notice: the build uses the copy. Some runners cannot reach that server at all.
+        if: steps.plan.outputs.build == 'true'
+        run: python3 -I scripts/update_index.py --check
       - name: open the pre-release
         if: steps.plan.outputs.build == 'true'
         env:

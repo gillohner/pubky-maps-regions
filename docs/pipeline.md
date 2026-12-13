@@ -12,7 +12,10 @@ the app see the build.
 The workflow [`build.yml`](../.github/workflows/build.yml) has three kinds of job:
 
 1. **plan** (`scripts/plan_build.py`, `scripts/open_release.py`)
-   - Downloads Geofabrik's `index-v1.json` once. Every later job uses this copy.
+   - Takes the repository's copy of Geofabrik's index (`data/geofabrik-index-v1.json`). Every job
+     uses this copy, and no job needs Geofabrik's server. The job also compares the copy with the
+     live index and prints a warning when they differ (see
+     [Refresh the region list](#refresh-the-region-list)).
    - Picks the regions: every region under the continent that has no parts gets a pack. A region
      with parts is a heading. Geofabrik's overlapping extras ("special" regions such as the Alps)
      are left out.
@@ -134,6 +137,27 @@ feed's names (`app`, `apk` and so on) is never signed.
 
 `--rehearsal` is for trying the signing with a throwaway key, as the workflow does. It also signs
 a test build, and prints no upload commands. Never give it the app's key.
+
+## Refresh the region list
+
+The region list and the polygons come from `data/geofabrik-index-v1.json`, a copy of Geofabrik's
+`index-v1.json`; `data/geofabrik-index-v1.info.json` says when it was fetched. A build never
+downloads the index: some of GitHub's runners cannot reach Geofabrik's server, and a new region
+list should be a change someone looked at.
+
+1. Refresh the copy. The command says which regions are new, gone, renamed or moved:
+
+   ```sh
+   python3 scripts/update_index.py
+   ```
+
+2. Read what changed. A region whose id is gone can no longer be updated on phones that have it;
+   the app offers the new regions for the place instead.
+3. Commit `data/` in a pull request. Its `rehearsal` job cuts a region with the new copy. The next
+   build uses it.
+
+`python3 scripts/update_index.py --check` only compares and writes nothing. The build's `plan` job
+runs it and warns when Geofabrik's index has changed.
 
 ## Build a whole manifest locally
 

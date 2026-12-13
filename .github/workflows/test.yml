@@ -29,6 +29,6 @@ jobs:
       - name: the scripts start with only the standard library
         # The build's jobs run them with the runner's own python3, without the virtual environment.
         run: |
-          for script in list_regions plan_build open_release build_packs build_finish verify_manifest sign_manifest; do
+          for script in list_regions update_index plan_build open_release build_packs build_finish verify_manifest sign_manifest; do
             python3 -I "scripts/$script.py" --help > /dev/null
           done

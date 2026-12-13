@@ -105,7 +105,7 @@ app accepts a downloaded file only with this size and SHA-256, wherever it came 
 | --- | --- |
 | `osm-vector` | The planet file of the map tiles: `release` is the day it was built, `data` the time of its OpenStreetMap data, `schema` the tile schema a style must draw. |
 | `landcover-vector` | The planet file of the land cover: `release` and `schema`. |
-| `boundaries` | `release` is the day Geofabrik's index was read. |
+| `boundaries` | `release` is the day the index of regions was fetched from Geofabrik. |
 
 Every pack of a manifest comes from the same build of a planet file.
 
