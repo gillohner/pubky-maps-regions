@@ -17,7 +17,15 @@ name: build
 # Runs on the 3rd of each month, and by hand. The monthly run builds nothing while the newest build
 # already holds the planet files' current build. A run by hand with `regions` is a test build of
 # only those regions.
+#
+# On a pull request that changes the pipeline, only `rehearsal` runs: it cuts one small region and
+# writes its manifest on the runner, with a read-only token and no release.
 on:
+  pull_request:
+    paths:
+      - .github/workflows/build.yml
+      - scripts/**
+      - requirements-ci.txt
   schedule:
     - cron: "23 4 3 * *"
   workflow_dispatch:
@@ -35,17 +43,41 @@ on:
         default: ""
         required: false
 concurrency:
-  # One build per continent and kind at a time: two would write into the same release.
-  group: build-${{ inputs.continent || 'europe' }}-${{ inputs.regions != '' && 'test' || 'full' }}-${{ inputs.tag }}
+  # One build per continent, kind and tag at a time: two would write into the same release.
+  # A pull request's rehearsal has a group of its own and never waits for a build.
+  group: >-
+    ${{ github.event_name == 'pull_request' && format('rehearsal-{0}', github.ref)
+    || format('build-{0}-{1}-{2}', inputs.continent || 'europe', inputs.regions != '' && 'test' || 'full', inputs.tag) }}
   cancel-in-progress: false
 permissions: {}
 env:
   # How many jobs cut packs. Eight run at a time (max-parallel below).
   JOBS: "16"
 jobs:
+  rehearsal:
+    name: cut one region (no release)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: cut Liechtenstein, the world pack and the boundaries, and write the manifest
+        run: |
+          work="$RUNNER_TEMP/work" out="$RUNNER_TEMP/out"
+          python3 -I scripts/plan_build.py --out plan --work "$work" --regions liechtenstein
+          python3 -I scripts/build_packs.py --regions liechtenstein --index plan/index-v1.json --out "$out" --work "$work"
+          python3 -I scripts/build_finish.py --plan plan --facts "$out/packs.json" --out "$out" --work "$work"
+          python3 -I scripts/verify_manifest.py "$out/regions.unsigned.json" --unsigned --files "$out" --all-files
+
   plan:
-    # The monthly run is for this repository only, not for forks.
-    if: github.event_name != 'schedule' || github.repository == 'gillohner/pubky-maps-regions'
+    # Never on a pull request. The monthly run is for this repository only, not for forks.
+    if: >-
+      github.event_name != 'pull_request'
+      && (github.event_name != 'schedule' || github.repository == 'gillohner/pubky-maps-regions')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:

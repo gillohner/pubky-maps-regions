@@ -140,6 +140,11 @@ The tests need no network. They use stand-ins for the two tools and for GitHub, 
 with a key made in the test. [`test.yml`](../.github/workflows/test.yml) runs them on every pull
 request.
 
+A pull request that changes the pipeline (`scripts/`, `build.yml` or `requirements-ci.txt`) also
+runs `build.yml`'s job `rehearsal`: it cuts Liechtenstein, the world pack and the boundaries from
+the real planet files with the pinned tools, writes the manifest and checks the files against it.
+It uploads nothing and its token can only read.
+
 ## Change a pinned tool
 
 `scripts/regionpacks/tools.py` names the version, the download address and the SHA-256 of

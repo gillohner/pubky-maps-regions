@@ -29,11 +29,22 @@ class WorkflowRulesTest(unittest.TestCase):
         self.assertNotIn("write", test)
         self.assertRegex(build, r"(?m)^permissions: \{\}\n")
         granted = re.findall(r"(?m)^    permissions:\n((?:      .*\n)+)", build)
-        self.assertEqual(len(granted), 3, "each job that uploads names its permissions")
-        for block in granted:
+        self.assertEqual(len(granted), 4, "each job names its permissions")
+        self.assertEqual(granted[0], "      contents: read\n", "the pull request's job cannot write")
+        for block in granted[1:]:
             self.assertRegex(block, r"^      contents: write( #.*)?\n$")
         self.assertNotIn("secrets.", build)
-        self.assertNotIn("pull_request", build)
+
+    def test_a_pull_request_runs_only_the_job_that_cannot_write(self):
+        build = WORKFLOWS[0].read_text()
+        jobs = dict(re.findall(r"(?m)^  (\w+):\n((?:    .*\n|\n)+)", build.split("\njobs:\n", 1)[1]))
+        self.assertEqual(list(jobs), ["rehearsal", "plan", "packs", "finish"])
+        self.assertIn("if: github.event_name == 'pull_request'", jobs["rehearsal"])
+        self.assertNotIn("github.token", jobs["rehearsal"])
+        self.assertNotIn("--upload", jobs["rehearsal"])
+        self.assertIn("github.event_name != 'pull_request'", jobs["plan"])
+        for later in ("packs", "finish"):
+            self.assertRegex(jobs[later], r"needs: (plan|\[plan, packs\])")
 
     def test_inputs_reach_the_shell_only_through_the_environment(self):
         for path in WORKFLOWS:
