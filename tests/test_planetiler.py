@@ -114,13 +114,42 @@ class ExtractTest(unittest.TestCase):
             error.answered = True
             raise error
 
-        with mock.patch.object(tools, "download", unreachable):
-            with self.assertRaises(planetiler.ExtractUnreachable):
+        with mock.patch.object(tools, "download", unreachable), \
+                mock.patch.object(planetiler, "reachability", lambda url: "download.example: 192.0.2.1 TimeoutError: timed out"):
+            with self.assertRaises(planetiler.ExtractUnreachable) as raised:
                 planetiler.fetch_extract("https://download.example/x.osm.pbf", self.root / "x.osm.pbf")
+        self.assertIn("[download.example: 192.0.2.1 TimeoutError: timed out]", str(raised.exception))
         with mock.patch.object(tools, "download", missing):
             with self.assertRaises(tools.ToolError) as raised:
                 planetiler.fetch_extract("https://download.example/x.osm.pbf", self.root / "x.osm.pbf")
         self.assertNotIsInstance(raised.exception, planetiler.ExtractUnreachable)
+
+
+class ReachabilityTest(unittest.TestCase):
+    def test_each_address_is_named_with_what_it_did(self):
+        import socket
+
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        self.addCleanup(server.close)
+        port = server.getsockname()[1]
+        infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443)),
+                 (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.2", 443))]
+
+        real = socket.create_connection
+
+        def connect(address, timeout):
+            if address[0] == "127.0.0.2":
+                raise TimeoutError("timed out")
+            return real(("127.0.0.1", port), timeout=timeout)
+
+        resolve = socket.getaddrinfo
+        with mock.patch.object(socket, "getaddrinfo",
+                               lambda host, *a, **k: infos if host == "download.example" else resolve(host, *a, **k)), \
+                mock.patch.object(socket, "create_connection", connect):
+            text = planetiler.reachability("https://download.example/x.osm.pbf", timeout=1)
+        self.assertEqual(text, "download.example: 127.0.0.1 connects; 127.0.0.2 TimeoutError: timed out")
 
 
 class InputsTest(unittest.TestCase):

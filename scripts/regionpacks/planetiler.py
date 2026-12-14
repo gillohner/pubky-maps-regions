@@ -200,13 +200,37 @@ class ExtractUnreachable(ToolError):
     """Geofabrik's server could not be reached at all for an extract (no answer, not an error answer)."""
 
 
+def reachability(url: str, timeout: float = 10.0) -> str:
+    """What a TCP connection to each address of the URL's host gives, for the log.
+
+    A failed download reports only its first address's error, often the IPv6 one on a runner without
+    IPv6. This says what each address did, so a person can tell a filter (timed out) from a refusal.
+    """
+    import socket
+    import urllib.parse
+
+    host = urllib.parse.urlsplit(url).hostname or ""
+    try:
+        addresses = sorted({info[4][0] for info in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)})
+    except OSError as error:
+        return f"{host}: no address ({error})"
+    results = []
+    for address in addresses:
+        try:
+            with socket.create_connection((address, 443), timeout=timeout):
+                results.append(f"{address} connects")
+        except OSError as error:
+            results.append(f"{address} {type(error).__name__}: {getattr(error, 'strerror', None) or error}")
+    return f"{host}: " + "; ".join(results)
+
+
 def _download(url: str, to: Path) -> None:
     try:
         tools.download(url, to)
     except ToolError as error:
         if error.answered:  # such as 404: the server was reached; this runner is not the problem
             raise
-        raise ExtractUnreachable(str(error)) from error
+        raise ExtractUnreachable(f"{error} [{reachability(url)}]") from error
 
 
 def fetch_extract(url: str, to: Path, tries: int = 2) -> dict:
