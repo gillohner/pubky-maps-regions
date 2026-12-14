@@ -72,7 +72,7 @@ class WorkflowRulesTest(unittest.TestCase):
 
     def test_planetilers_inputs_are_downloaded_once_and_shared_through_the_runs_cache(self):
         build = BY_NAME["build"]
-        keys = re.findall(r"key: (.+)", build)
+        keys = [key for key in re.findall(r"(?<!-)key: (.+)", build) if key.startswith("planetiler-inputs")]
         self.assertEqual(keys, ["planetiler-inputs-${{ github.run_id }}"] * 3)
         self.assertEqual(build.count("scripts/fetch_inputs.py --out"), 2, "in plan, and in the rehearsal")
         packs = build[build.index("\n  packs:"):build.index("\n  finish:")]
@@ -88,6 +88,15 @@ class WorkflowRulesTest(unittest.TestCase):
         self.assertIn("format('build-{0}', inputs.continent || 'europe')", group)
         self.assertNotIn("inputs.tag", group)
         self.assertNotIn("inputs.regions", group)
+
+    def test_a_packs_job_keeps_its_facts_from_one_attempt_to_the_next(self):
+        packs = BY_NAME["build"][BY_NAME["build"].index("\n  packs:"):BY_NAME["build"].index("\n  finish:")]
+        key = "facts-${{ github.run_id }}-${{ matrix.chunk }}-${{ github.run_attempt }}"
+        self.assertEqual(packs.count(f"key: {key}"), 2, "restored and saved under the attempt's key")
+        self.assertIn("restore-keys: facts-${{ github.run_id }}-${{ matrix.chunk }}-\n", packs)
+        save = packs[packs.index("actions/cache/save"):]
+        self.assertTrue(save.split("\n")[1].strip() == "if: always()", "saved also when the job failed")
+        self.assertIn('--upload --tag "$TAG" --resume', packs)
 
     def test_runners_are_pinned(self):
         for path in WORKFLOWS:

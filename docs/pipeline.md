@@ -92,15 +92,18 @@ million tiles of mostly open sea.
   its failed jobs again on other runners, up to the run's third attempt
   (`scripts/rerun_unreachable.py`); after that, or for any other failure, choose "Re-run failed
   jobs" yourself. An error answer such as 404, or an extract that fails its MD5 check twice, fails
-  only its region and is never re-run by itself. The pipeline never tries to get around a server
-  that refuses it.
+  only its region and is never re-run by itself. Geofabrik replaces its extracts every night,
+  between about midnight and 03:00 UTC; during that time a sum may not match twice, or the server
+  answers 502, and a run again later works. The pipeline never tries to get around a server that
+  refuses it.
 - **A range request fails:** `versatiles` tries it again by itself, up to 32 times. A cut that still
   broke off is tried again, three times in all, one and two minutes apart.
 - **An upload fails:** it is tried again, replacing a half-uploaded file. A rate limit is waited
   out.
 - **A region fails:** the other regions of the job are still built, and the job fails at its end,
-  naming the region. Choose "Re-run failed jobs": the job builds its list again and replaces the
-  files, and `finish` runs once every list is built. Replacing a file costs two requests instead
+  naming the region. Choose "Re-run failed jobs": the job keeps every region an earlier attempt
+  finished whose files are in the release unchanged (its facts are kept in the run's cache from one
+  attempt to the next) and builds the rest; `finish` runs once every list is built. Replacing a file costs two requests instead
   of one. The workflow's token has 1,000 requests an hour, which a first build (about 470) and a
   re-run of some lists stay under; beyond that, the upload waits for the limit to open again.
 - **The planet file changed during the build** (VersaTiles builder): `finish` refuses to write a

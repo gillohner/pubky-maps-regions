@@ -468,6 +468,47 @@ class ScriptsTest(unittest.TestCase):
         self.assertNotEqual(now["berlin.openmaptiles.pmtiles"], first["berlin.openmaptiles.pmtiles"])
         self.assertEqual(now["switzerland.openmaptiles.pmtiles"], first["switzerland.openmaptiles.pmtiles"])
 
+    def test_a_job_run_again_builds_only_what_it_did_not_finish(self):
+        self.plan("--jobs", "1")
+        tag = self.outputs()["tag"]
+        (self.root / "plan" / "inputs.json").write_bytes((self.inputs / "inputs.json").read_bytes())
+        run(open_release, "--tag", tag, "--target", "abc")
+        facts = self.root / "facts" / "packs-1.json"
+        args = ("--regions", "bayern,berlin,liechtenstein,switzerland", "--index", self.root / "plan" / "index-v1.json",
+                "--facts", facts, "--upload", "--tag", tag, "--resume")
+        self.missing = {"liechtenstein"}
+        code, printed = self.packs(*args)
+        self.assertIn("1 of 4 regions failed: liechtenstein", str(code))
+        self.assertEqual(sorted(json.loads(facts.read_text())["regions"]), ["bayern", "berlin", "switzerland"])
+
+        self.missing, self.extract_downloads = set(), []
+        del Hub.releases[tag]["assets"]["berlin.openmaptiles.pmtiles"]  # gone since: built again
+        code, printed = self.packs(*args)
+        self.assertEqual(code, 0, printed)
+        self.assertIn("1/4 bayern: kept from an earlier attempt", printed)
+        self.assertEqual(sorted(self.extract_downloads), ["berlin", "liechtenstein"])
+        document = json.loads(facts.read_text())
+        self.assertEqual(sorted(document["regions"]), ["bayern", "berlin", "liechtenstein", "switzerland"])
+        self.assertEqual(sorted(document["extracts"]), ["bayern", "berlin", "liechtenstein", "switzerland"])
+        code, printed = self.finish("--upload")
+        self.assertEqual(code, 0, printed)
+
+    def test_resume_keeps_nothing_of_another_builder_or_a_changed_file(self):
+        from regionpacks import github as hubs
+
+        facts = self.root / "facts.json"
+        packs = {"bayern": support.region_packs("bayern")}
+        facts.write_text(json.dumps({"builder": "versatiles", "regions": packs, "extracts": {}}))
+        assets = [{"name": "bayern.openmaptiles.pmtiles", "size": 1000, "state": "uploaded",
+                   "digest": "sha256:" + packs["bayern"]["openmaptiles"]["sha256"]}]
+        self.assertEqual(build_packs.kept(facts, "planetiler", assets), ({}, {}))
+        facts.write_text(json.dumps({"builder": "planetiler", "regions": packs, "extracts": {"bayern": {"size": 1}}}))
+        self.assertEqual(build_packs.kept(facts, "planetiler", assets)[0], packs)
+        assets[0]["digest"] = "sha256:" + "0" * 64
+        self.assertEqual(build_packs.kept(facts, "planetiler", assets), ({}, {}))
+        self.assertEqual(build_packs.kept(self.root / "missing.json", "planetiler", assets), ({}, {}))
+        self.assertIsNotNone(hubs)
+
     def test_a_local_build_keeps_its_files_and_uploads_nothing(self):
         self.build("--regions", "liechtenstein", upload=False)
         code, printed = self.finish()

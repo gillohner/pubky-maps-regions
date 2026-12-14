@@ -12,7 +12,7 @@ the tiles that touch the polygon, check and hash the file.
 
 Usage: build_packs.py --regions id,id --out <dir> [--builder planetiler|versatiles]
                       [--inputs <dir> [--plan <dir>]] [--index index-v1.json] [--work <dir>]
-                      [--facts <file>] [--upload --tag <tag> [--test] [--repo owner/name]]
+                      [--facts <file>] [--upload --tag <tag> [--test] [--resume] [--repo owner/name]]
 
 Without --index, the repository's copy of Geofabrik's index is read. With --plan, the inputs are
 checked against the plan's inputs.json first. Without --upload, the packs stay in --out. With
@@ -21,7 +21,12 @@ disk never holds more than one region. A release that is published, signed, of t
 (test or full) or of the other builder is refused before anything is uploaded.
 
 --facts is where the packs' names, sizes, SHA-256, tile counts and extracts are written (default:
-<out>/packs.json); build_finish.py reads these files.
+<out>/packs.json), after each region; build_finish.py reads these files.
+
+--resume (with --upload) reads the facts file an earlier attempt of the same job left and keeps
+each region of it whose files are in the release with the same size and SHA-256: a job run again
+builds only what it did not finish. In the workflow the facts file is kept in the run's cache from
+one attempt to the next.
 
 A region that fails does not stop the others, but the command then ends with an error. When the
 extracts of two regions in a row could not be downloaded at all (no answer from Geofabrik's server,
@@ -43,6 +48,26 @@ from regionpacks import builders, cut, geofabrik, github, planetiler, release, t
 
 # Regions in a row whose extract could not be downloaded before the rest are not tried.
 UNREACHABLE_AFTER = 2
+
+
+def kept(facts_file: Path, builder: str, assets: list[dict]) -> tuple[dict, dict]:
+    """The regions of an earlier attempt's facts whose files the release holds unchanged."""
+    if not facts_file.exists():
+        return {}, {}
+    try:
+        earlier = json.loads(facts_file.read_text(encoding="utf-8"))
+    except ValueError:
+        return {}, {}
+    if earlier.get("builder") != builder:
+        return {}, {}
+    stored = {asset.get("name"): asset for asset in assets if asset.get("state") == "uploaded"}
+    regions = {}
+    for region_id, packs in earlier.get("regions", {}).items():
+        if all(pack["name"] in stored and stored[pack["name"]].get("size") == pack["size"]
+               and github.digest_sha256(stored[pack["name"]]) == pack["sha256"] for pack in packs.values()):
+            regions[region_id] = packs
+    extracts = {k: v for k, v in earlier.get("extracts", {}).items() if k in regions}
+    return regions, extracts
 
 
 def build_planetiler(region, tool: Path, inputs: Path, out: Path, work: Path) -> tuple[dict, dict]:
@@ -78,6 +103,7 @@ def main() -> None:
     parser.add_argument("--upload", action="store_true")
     parser.add_argument("--tag")
     parser.add_argument("--test", action="store_true", help="the release is a test build's")
+    parser.add_argument("--resume", action="store_true", help="keep what an earlier attempt finished")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--planet", default=cut.PLANET_BASE, help="where the planet files are")
     args = parser.parse_args()
@@ -114,11 +140,24 @@ def main() -> None:
             KeyError) as error:
         sys.exit(f"build_packs: {error}")
 
+    facts_file = Path(args.facts) if args.facts else out / "packs.json"
+    facts_file.parent.mkdir(parents=True, exist_ok=True)
     facts: dict[str, dict] = {}
     extracts: dict[str, dict] = {}
+    if args.resume and hub is not None:
+        facts, extracts = kept(facts_file, args.builder, assets)
+
+    def write_facts() -> None:
+        document = {"builder": args.builder, "regions": facts,
+                    "extracts": {k: v for k, v in extracts.items() if k in facts}}
+        facts_file.write_text(json.dumps(document, indent=1) + "\n", encoding="utf-8")
+
     failed: list[str] = []
     unreachable = 0
     for number, region in enumerate(regions, start=1):
+        if region.id in facts:
+            print(f"{number}/{len(regions)} {region.id}: kept from an earlier attempt", flush=True)
+            continue
         if unreachable >= UNREACHABLE_AFTER:
             failed.append(region.id)
             print(f"::error::{region.id}: not tried: the extracts of {unreachable} regions in a row could not be "
@@ -156,12 +195,9 @@ def main() -> None:
         fetched = (f"extract {extracts[region.id]['size'] / 1e6:.1f} MB ({extracts[region.id]['seconds']:.0f} s), "
                    if region.id in extracts else "")
         print(f"{number}/{len(regions)} {region.id}: {fetched}{sizes}, {time.time() - started:.0f} s", flush=True)
+        write_facts()
 
-    facts_file = Path(args.facts) if args.facts else out / "packs.json"
-    facts_file.parent.mkdir(parents=True, exist_ok=True)
-    facts_file.write_text(json.dumps({"builder": args.builder, "regions": facts,
-                                      "extracts": {k: v for k, v in extracts.items() if k in facts}},
-                                     indent=1) + "\n", encoding="utf-8")
+    write_facts()
     if failed:
         sys.exit(f"build_packs: {len(failed)} of {len(regions)} regions failed: {', '.join(failed)}")
     total = sum(pack["size"] for packs in facts.values() for pack in packs.values())

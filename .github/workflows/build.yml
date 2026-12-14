@@ -196,6 +196,12 @@ jobs:
           path: ${{ runner.temp }}/inputs
           key: planetiler-inputs-${{ github.run_id }}
           fail-on-cache-miss: true
+      # What an earlier attempt of this job finished: a job run again builds only the rest.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: facts/
+          key: facts-${{ github.run_id }}-${{ matrix.chunk }}-${{ github.run_attempt }}
+          restore-keys: facts-${{ github.run_id }}-${{ matrix.chunk }}-
       - name: build, check and upload the packs
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -208,10 +214,15 @@ jobs:
           df -h --output=avail,target / | tail -1
           nproc; free -g | head -2
           args=(--regions "$REGIONS" --index plan/index-v1.json --builder "$BUILDER" --out "$RUNNER_TEMP/out"
-                --work "$RUNNER_TEMP/work" --facts "facts/packs-$CHUNK.json" --upload --tag "$TAG")
+                --work "$RUNNER_TEMP/work" --facts "facts/packs-$CHUNK.json" --upload --tag "$TAG" --resume)
           if [ "$BUILDER" = planetiler ]; then args+=(--inputs "$RUNNER_TEMP/inputs" --plan plan); fi
           if [ "$TEST" = true ]; then args+=(--test); fi
           python3 -I scripts/build_packs.py "${args[@]}"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always()
+        with:
+          path: facts/
+          key: facts-${{ github.run_id }}-${{ matrix.chunk }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: facts-${{ matrix.chunk }}
