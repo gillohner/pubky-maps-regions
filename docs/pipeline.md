@@ -79,9 +79,12 @@ The workflow [`build.yml`](../.github/workflows/build.yml) has three kinds of jo
      against the real release, then `scripts/verify_manifest.py` on the result. The key and the
      signed file are thrown away.
 
-The first build of Europe with VersaTiles (218 regions, 439 files, 26.7 GB) took 57 minutes. A job
-took between 7 and 29 minutes; the longest cut Svalbard and Jan Mayen, whose bounding box is 5.8
-million tiles of mostly open sea.
+The first build of Europe with Planetiler (2026-12-13, 218 regions, 221 files, 27.9 GB, from 33.0
+GB of extracts) took jobs of 1 to 89 minutes; Geofabrik served the extracts at about 0.77 MB/s to
+each runner, which was 75 % of the jobs' time. Sweden's pack (1.70 GB) is the largest, 79 % of the
+2 GiB limit; Ukraine (1.19 GB) is the only other one over 1 GiB. Five of its 16 jobs got runners that
+could not reach Geofabrik's server, and it took six attempts until every job had one that could.
+With VersaTiles the same regions were 439 files and 26.7 GB, built in 57 minutes.
 
 ### When something fails
 
