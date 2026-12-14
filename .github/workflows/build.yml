@@ -1,0 +1,285 @@
+name: build
+# Builds the region packs of one continent and publishes them as the files of a pre-release.
+#
+#   plan    picks the regions from the repository's copy of Geofabrik's index, splits them over
+#           the jobs and opens the pre-release (scripts/plan_build.py, scripts/open_release.py).
+#           With the planetiler builder it also downloads Planetiler's inputs (Natural Earth,
+#           water polygons, lake centerlines) once and keeps them in this run's cache
+#           (scripts/fetch_inputs.py)
+#   packs   one job per list of regions, one region after the other (scripts/build_packs.py):
+#           planetiler (default): the region's OpenStreetMap extract from Geofabrik, built into
+#           OpenMapTiles tiles; versatiles (fallback): two packs cut from VersaTiles' planet
+#           files. Each pack is checked, uploaded and deleted before the next region.
+#   finish  the world pack (VersaTiles, zoom 0 to 6), the boundaries file and regions.unsigned.json,
+#           compared with the release's files before it is uploaded (scripts/build_finish.py);
+#           then a signing rehearsal with a key made for this run only
+#
+# The build holds no signing key. The app uses a release once regions.json, the signed manifest, is
+# added to it on the machine that holds the key (scripts/sign_manifest.py), and the release is
+# published. Until then the release stays a pre-release.
+#
+# Runs on the 3rd of each month with the planetiler builder, and by hand. A run by hand with
+# `regions` is a test build of only those regions. A run whose packs jobs failed only because
+# their runner could not reach Geofabrik is run again by rerun.yml.
+#
+# On a pull request that changes the pipeline, only `rehearsal` runs: it builds one small region
+# with each builder and writes the manifests on the runner, with a read-only token and no release.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/build.yml
+      - data/**
+      - scripts/**
+      - requirements-ci.txt
+  schedule:
+    - cron: "23 4 3 * *"
+  workflow_dispatch:
+    inputs:
+      continent:
+        description: "Continent: its id in Geofabrik's index"
+        default: europe
+        required: true
+      regions:
+        description: "Test build: only these region ids, comma-separated (liechtenstein,switzerland)"
+        default: ""
+        required: false
+      tag:
+        description: "Release tag (default: <date>-<continent>, with regions <date>-<continent>-test)"
+        default: ""
+        required: false
+      builder:
+        description: "How regions are built: planetiler (from each region's OpenStreetMap extract) or versatiles (fallback)"
+        type: choice
+        options: [planetiler, versatiles]
+        default: planetiler
+        required: true
+concurrency:
+  # One build per continent at a time, whatever its tag: two could write into the same release.
+  # A pull request's rehearsal has a group of its own and never waits for a build.
+  group: >-
+    ${{ github.event_name == 'pull_request' && format('rehearsal-{0}', github.ref)
+    || format('build-{0}', inputs.continent || 'europe') }}
+  cancel-in-progress: false
+permissions: {}
+env:
+  # How many jobs cut packs. Eight run at a time (max-parallel below).
+  JOBS: "16"
+jobs:
+  rehearsal:
+    name: build one region with each builder (no release)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Liechtenstein with Planetiler, the world pack and the boundaries, and the manifest
+        run: |
+          work="$RUNNER_TEMP/work" out="$RUNNER_TEMP/planetiler" inputs="$RUNNER_TEMP/inputs"
+          python3 -I scripts/plan_build.py --out plan --work "$work" --regions liechtenstein
+          python3 -I scripts/fetch_inputs.py --out "$inputs"
+          cp "$inputs/inputs.json" plan/
+          python3 -I scripts/build_packs.py --regions liechtenstein --index plan/index-v1.json --out "$out" --work "$work" \
+            --inputs "$inputs" --plan plan
+          python3 -I scripts/build_finish.py --plan plan --facts "$out/packs.json" --out "$out" --work "$work"
+          python3 -I scripts/verify_manifest.py "$out/regions.unsigned.json" --unsigned --files "$out" --all-files
+      - name: Liechtenstein with the VersaTiles cut (the fallback)
+        run: |
+          work="$RUNNER_TEMP/work" out="$RUNNER_TEMP/versatiles"
+          python3 -I scripts/plan_build.py --out plan-versatiles --work "$work" --regions liechtenstein --builder versatiles
+          python3 -I scripts/build_packs.py --regions liechtenstein --index plan-versatiles/index-v1.json --out "$out" \
+            --work "$work" --builder versatiles
+          python3 -I scripts/build_finish.py --plan plan-versatiles --facts "$out/packs.json" --out "$out" --work "$work"
+          python3 -I scripts/verify_manifest.py "$out/regions.unsigned.json" --unsigned --files "$out" --all-files
+
+  plan:
+    # Never on a pull request. The monthly run is for this repository only, not for forks.
+    if: >-
+      github.event_name != 'pull_request'
+      && (github.event_name != 'schedule' || github.repository == 'gillohner/pubky-maps-regions')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write # opens the pre-release
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      build: ${{ steps.plan.outputs.build }}
+      test: ${{ steps.plan.outputs.test }}
+      builder: ${{ steps.plan.outputs.builder }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: plan the build
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CONTINENT: ${{ inputs.continent || 'europe' }}
+          REGIONS: ${{ inputs.regions }}
+          TAG: ${{ inputs.tag }}
+          BUILDER: ${{ inputs.builder || 'planetiler' }}
+        run: |
+          args=(--out plan --work "$RUNNER_TEMP/work" --root "$CONTINENT" --regions "$REGIONS" --tag "$TAG" --jobs "$JOBS"
+                --builder "$BUILDER")
+          python3 -I scripts/plan_build.py "${args[@]}"
+      # Planetiler's inputs, once per run: every packs job restores them from this cache.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.plan.outputs.build == 'true' && steps.plan.outputs.builder == 'planetiler'
+        id: inputs
+        with:
+          path: ${{ runner.temp }}/inputs
+          key: planetiler-inputs-${{ github.run_id }}
+      - name: download Planetiler's inputs
+        if: steps.plan.outputs.build == 'true' && steps.plan.outputs.builder == 'planetiler'
+        run: |
+          python3 -I scripts/fetch_inputs.py --out "$RUNNER_TEMP/inputs"
+          cp "$RUNNER_TEMP/inputs/inputs.json" plan/
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: >-
+          steps.plan.outputs.build == 'true' && steps.plan.outputs.builder == 'planetiler'
+          && steps.inputs.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/inputs
+          key: planetiler-inputs-${{ github.run_id }}
+      - name: compare the repository's copy of Geofabrik's index with the live one
+        # Only a notice: the build uses the copy. Some runners cannot reach that server at all.
+        if: steps.plan.outputs.build == 'true'
+        run: python3 -I scripts/update_index.py --check
+      - name: open the pre-release
+        if: steps.plan.outputs.build == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          TEST: ${{ steps.plan.outputs.test }}
+          BUILDER: ${{ steps.plan.outputs.builder }}
+        run: |
+          args=(--tag "$TAG" --target "$GITHUB_SHA" --builder "$BUILDER")
+          if [ "$TEST" = true ]; then args+=(--test); fi
+          python3 -I scripts/open_release.py "${args[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plan
+          path: plan/
+          if-no-files-found: error
+          retention-days: 14
+
+  packs:
+    name: packs ${{ matrix.chunk }}
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    # A job may run six hours. With Planetiler most of a job is downloading extracts, which Geofabrik
+    # serves at about 0.7 MB/s to a runner: Sweden alone (1.1 GB) takes 34 minutes.
+    timeout-minutes: 350
+    permissions:
+      contents: write # uploads the packs to the pre-release
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: plan
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: needs.plan.outputs.builder == 'planetiler'
+        with:
+          path: ${{ runner.temp }}/inputs
+          key: planetiler-inputs-${{ github.run_id }}
+          fail-on-cache-miss: true
+      # What an earlier attempt of this job finished: a job run again builds only the rest.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: facts/
+          key: facts-${{ github.run_id }}-${{ matrix.chunk }}-${{ github.run_attempt }}
+          restore-keys: facts-${{ github.run_id }}-${{ matrix.chunk }}-
+      - name: build, check and upload the packs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          TEST: ${{ needs.plan.outputs.test }}
+          BUILDER: ${{ needs.plan.outputs.builder }}
+          REGIONS: ${{ matrix.regions }}
+          CHUNK: ${{ matrix.chunk }}
+        run: |
+          df -h --output=avail,target / | tail -1
+          nproc; free -g | head -2
+          args=(--regions "$REGIONS" --index plan/index-v1.json --builder "$BUILDER" --out "$RUNNER_TEMP/out"
+                --work "$RUNNER_TEMP/work" --facts "facts/packs-$CHUNK.json" --upload --tag "$TAG" --resume)
+          if [ "$BUILDER" = planetiler ]; then args+=(--inputs "$RUNNER_TEMP/inputs" --plan plan); fi
+          if [ "$TEST" = true ]; then args+=(--test); fi
+          python3 -I scripts/build_packs.py "${args[@]}"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always()
+        with:
+          path: facts/
+          key: facts-${{ github.run_id }}-${{ matrix.chunk }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: facts-${{ matrix.chunk }}
+          path: facts/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  finish:
+    needs: [plan, packs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write # uploads the world pack, the boundaries and the unsigned manifest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: plan
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: facts-*
+          path: facts
+          merge-multiple: true
+      - name: world pack, boundaries and the unsigned manifest
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I scripts/build_finish.py --plan plan --facts facts --out "$RUNNER_TEMP/out" \
+            --work "$RUNNER_TEMP/work" --upload
+      - name: check the published manifest
+        # Reads regions.unsigned.json back from the release, as the signing machine and a mirror do.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          python3 -I scripts/verify_manifest.py --unsigned --release "$TAG" --repo "$GITHUB_REPOSITORY" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/regions.unsigned.json"
+      - name: rehearse signing with a throwaway key
+        # Proves that this release can be signed and that the signed file verifies. The key is made
+        # here and thrown away, and the signed file is not uploaded: the real key is not in CI.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes -r requirements-ci.txt
+          rehearsal="$RUNNER_TEMP/rehearsal"
+          mkdir "$rehearsal"
+          (umask 077 && openssl genpkey -algorithm ed25519 -out "$rehearsal/throwaway.pem")
+          openssl pkey -in "$rehearsal/throwaway.pem" -pubout -outform DER | tail -c 32 | base64 -w0 > "$rehearsal/throwaway.pub"
+          "$RUNNER_TEMP/venv/bin/python" -I scripts/sign_manifest.py --key "$rehearsal/throwaway.pem" \
+            --public-key "$rehearsal/throwaway.pub" --release "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --out "$rehearsal/regions.json" --rehearsal
+          "$RUNNER_TEMP/venv/bin/python" -I scripts/verify_manifest.py "$rehearsal/regions.json" \
+            --public-key "$rehearsal/throwaway.pub" --release "$TAG" --repo "$GITHUB_REPOSITORY"
+          rm -rf "$rehearsal"

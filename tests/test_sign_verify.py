@@ -1,0 +1,360 @@
+"""Signs a manifest with a throwaway key and checks it, as the key's machine and the app do."""
+import base64
+import contextlib
+import importlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+
+import support
+from regionpacks import github, manifest
+
+sign_manifest = importlib.import_module("sign_manifest")
+verify_manifest = importlib.import_module("verify_manifest")
+
+
+def run(module, *args) -> tuple[int | str, str]:
+    """Runs a script's main: (its exit code or message, everything it printed)."""
+    printed = io.StringIO()
+    code: int | str = 0
+    with mock.patch.object(sys, "argv", [module.__name__, *map(str, args)]):
+        with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed):
+            try:
+                module.main()
+            except SystemExit as stop:
+                code = stop.code if stop.code is not None else 0
+    return code, printed.getvalue() + (code if isinstance(code, str) else "")
+
+
+class Release:
+    """Stands in for GitHub: one release with the manifest's files and regions.unsigned.json."""
+
+    def __init__(self, document: dict, digests: bool = True):
+        self.raw = manifest.serialize(document).encode("utf-8")
+        self.assets = support.assets_of(document, digests)
+        self.unsigned = {"id": 900, "name": "regions.unsigned.json", "size": len(self.raw), "state": "uploaded",
+                         "digest": "sha256:" + __import__("hashlib").sha256(self.raw).hexdigest(),
+                         "browser_download_url": manifest.release_url(support.REPO, support.TAG, "regions.unsigned.json")}
+        self.tokens = []
+        self.name = f"Region packs {support.TAG}"
+        self.hashed = []
+        self.sizes = {a["browser_download_url"]: (a["size"], a["digest"][7:] if a["digest"] else None) for a in self.assets}
+        self.by_url = {}
+
+    def patches(self):
+        outer = self
+
+        class Hub:
+            def __init__(self, repo, token=None, **_):
+                assert repo == support.REPO, repo
+                outer.tokens.append(token)
+
+            def release_by_tag(self, tag):
+                found = {"id": 1, "tag_name": tag, "prerelease": True, "name": outer.name}
+                return found if tag == support.TAG else None
+
+            def assets(self, release_id):
+                return outer.assets + [outer.unsigned]
+
+        def fetch(url, **_):
+            assert url == outer.unsigned["browser_download_url"], url
+            return outer.raw
+
+        def hash_url(url, **_):
+            outer.hashed.append(url)
+            return outer.by_url[url]
+
+        return (mock.patch.object(github, "GitHub", Hub), mock.patch.object(github, "fetch", fetch),
+                mock.patch.object(github, "hash_url", hash_url))
+
+
+class SignVerifyTest(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.root = Path(self.folder.name)
+        self.key = ed25519.Ed25519PrivateKey.generate()
+        self.pem = self.key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                          serialization.NoEncryption())
+        self.key_file = self.root / "throwaway.pem"
+        self.key_file.write_bytes(self.pem)
+        self.key_file.chmod(0o600)
+        self.public_file = self.write_public(self.key, "key.pub")
+        self.out = self.root / "regions.json"
+        self.document = support.built_manifest()
+        self.release = Release(self.document)
+
+    def write_public(self, key, name) -> Path:
+        raw = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        path = self.root / name
+        path.write_text(base64.b64encode(raw).decode() + "\n")
+        return path
+
+    def sign(self, *extra, release=None, key=None):
+        with contextlib.ExitStack() as stack:
+            for patch in (release or self.release).patches():
+                stack.enter_context(patch)
+            return run(sign_manifest, "--key", key or self.key_file, "--release", support.TAG, "--repo", support.REPO,
+                       "--out", self.out, *extra)
+
+    def test_sign_then_verify(self):
+        code, printed = self.sign("--public-key", self.public_file)
+        self.assertEqual(code, 0, printed)
+        outer = json.loads(self.out.read_text(encoding="utf-8"))
+        self.assertEqual(list(outer), ["manifest", "signature"])
+        self.assertEqual(outer["manifest"].encode("utf-8"), self.release.raw, "the signed string is the unsigned file's bytes")
+        self.key.public_key().verify(base64.b64decode(outer["signature"]), self.release.raw)
+        self.assertIn(f"gh release upload {support.TAG} {self.out} -R {support.REPO}", printed)
+        self.assertIn("--prerelease=false --latest", printed)
+        self.assertIn("4 regions, 7 files", printed)
+
+        code, printed = run(verify_manifest, self.out, "--public-key", self.public_file)
+        self.assertEqual(code, 0, printed)
+        self.assertIn("the signature and the format are right", printed)
+
+    def test_nothing_of_the_key_is_printed(self):
+        _, printed = self.sign("--public-key", self.public_file)
+        secret_lines = [line for line in self.pem.decode().splitlines() if not line.startswith("-----")]
+        seed = self.key.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+                                      serialization.NoEncryption())
+        for secret in (*secret_lines, base64.b64encode(seed).decode(), seed.hex()):
+            self.assertNotIn(secret, printed)
+            self.assertNotIn(secret, self.out.read_text())
+        self.assertIn(self.public_file.read_text().strip(), printed, "the public key is named")
+
+    def test_the_api_is_asked_without_a_token_unless_one_is_set(self):
+        with mock.patch.dict("os.environ", {}, clear=False) as env:
+            env.pop("GITHUB_TOKEN", None)
+            env.pop("GH_TOKEN", None)
+            self.sign()
+            env["GITHUB_TOKEN"] = "ghp_a-token-of-the-signer"
+            self.out.unlink()
+            _, printed = self.sign()
+        self.assertEqual(self.release.tokens, [None, "ghp_a-token-of-the-signer"])
+        self.assertNotIn("ghp_a-token-of-the-signer", printed)
+
+    def test_a_manifest_that_could_pass_as_an_update_feed_is_never_signed(self):
+        """The key also signs app updates, and the app's feed reader ignores names it does not know."""
+        feed_names = {"app": "to.pubky.maps", "channel": "edge", "versionCode": 999999, "versionName": "9.9.9",
+                      "minSdk": 26, "apk": {"url": "https://evil.example/x.apk", "size": 1, "sha256": "ab" * 32}}
+        code, printed = self.sign(release=Release(dict(self.document, **feed_names)))
+        self.assertIn("is a name of the app's update feed", str(code))
+        self.assertFalse(self.out.exists())
+        for name, value in feed_names.items():
+            code, _ = self.sign(release=Release(dict(self.document, **{name: value})))
+            self.assertIn(f"'{name}' is a name of the app's update feed", str(code))
+            self.assertFalse(self.out.exists())
+
+    def test_a_manifest_with_a_top_level_name_no_build_writes_is_not_signed(self):
+        code, _ = self.sign(release=Release(dict(self.document, later={"anything": 1})))
+        self.assertIn("nothing was signed: 'later' is not a top-level name", str(code))
+        self.assertFalse(self.out.exists())
+
+    def test_a_test_build_is_signed_only_as_a_rehearsal(self):
+        test_build = Release(self.document)
+        test_build.name = f"Test build {support.TAG}"
+        code, _ = self.sign(release=test_build)
+        self.assertIn("is a test build and is not signed for the app", str(code))
+        self.assertFalse(self.out.exists())
+        code, printed = self.sign("--rehearsal", "--public-key", self.public_file, release=test_build)
+        self.assertEqual(code, 0, printed)
+        self.assertTrue(self.out.exists())
+        self.assertIn("this was a rehearsal: do not upload the file", printed)
+        self.assertNotIn("gh release", printed)
+
+    def test_a_key_that_is_not_the_apps_is_refused(self):
+        other = self.write_public(ed25519.Ed25519PrivateKey.generate(), "app.pub")
+        code, printed = self.sign("--public-key", other)
+        self.assertIn("does not match the public key the app checks with", str(code))
+        self.assertFalse(self.out.exists())
+
+    def test_verify_refuses_another_key_a_changed_manifest_and_a_changed_signature(self):
+        self.sign()
+        other = self.write_public(ed25519.Ed25519PrivateKey.generate(), "other.pub")
+        code, _ = run(verify_manifest, self.out, "--public-key", other)
+        self.assertIn("signature is not valid", str(code))
+
+        outer = json.loads(self.out.read_text(encoding="utf-8"))
+        changed = self.root / "changed.json"
+        changed.write_text(json.dumps(dict(outer, manifest=outer["manifest"].replace("switzerland", "swaziland"))))
+        code, _ = run(verify_manifest, changed, "--public-key", self.public_file)
+        self.assertIn("signature is not valid", str(code))
+
+        spaced = self.root / "spaced.json"
+        spaced.write_text(json.dumps(dict(outer, manifest=outer["manifest"] + " ")))
+        code, _ = run(verify_manifest, spaced, "--public-key", self.public_file)
+        self.assertIn("signature is not valid", str(code), "the exact bytes are signed")
+
+        signature = bytearray(base64.b64decode(outer["signature"]))
+        signature[0] ^= 1
+        flipped = self.root / "flipped.json"
+        flipped.write_text(json.dumps(dict(outer, signature=base64.b64encode(bytes(signature)).decode())))
+        code, _ = run(verify_manifest, flipped, "--public-key", self.public_file)
+        self.assertIn("signature is not valid", str(code))
+
+    def test_a_validly_signed_file_that_is_no_manifest_is_refused(self):
+        feed = '{"format":1,"app":"to.pubky.maps","channel":"edge"}'
+        path = self.root / "feed.json"
+        path.write_text(manifest.envelope(feed, self.key.sign(feed.encode())))
+        code, _ = run(verify_manifest, path, "--public-key", self.public_file)
+        self.assertIn("not valid", str(code))
+        self.assertIn("type is None", str(code))
+
+    def test_a_release_that_differs_from_the_manifest_is_not_signed(self):
+        changed = Release(self.document)
+        changed.assets[3]["size"] += 1
+        code, printed = self.sign(release=changed)
+        self.assertIn("does not match release", str(code))
+        self.assertIn("nothing was signed", str(code))
+        self.assertFalse(self.out.exists())
+
+        replaced = Release(self.document)
+        replaced.assets[3]["digest"] = "sha256:" + "0" * 64
+        code, printed = self.sign(release=replaced)
+        self.assertIn("has SHA-256 " + "0" * 64, printed)
+        self.assertFalse(self.out.exists())
+
+    def test_an_unsigned_manifest_that_is_not_the_releases_is_not_signed(self):
+        swapped = Release(self.document)
+        swapped.raw = swapped.raw.replace(b"Switzerland", b"Swizzerland")
+        code, _ = self.sign(release=swapped)
+        self.assertIn("SHA-256 differs", str(code))
+        short = Release(self.document)
+        short.unsigned["size"] += 1
+        code, _ = self.sign(release=short)
+        self.assertIn("the release says", str(code))
+        self.assertFalse(self.out.exists())
+
+    def test_files_without_a_digest_are_downloaded_and_hashed_before_signing(self):
+        bare = Release(self.document, digests=False)
+        entries = [entry for _, entry in manifest.files_of(self.document)]
+        bare.by_url = {entry["url"]: (entry["size"], entry["sha256"]) for entry in entries}
+        code, printed = self.sign(release=bare)
+        self.assertEqual(code, 0, printed)
+        self.assertEqual(sorted(bare.hashed), sorted(entry["url"] for entry in entries))
+        self.assertIn("7 files had no SHA-256 from GitHub and were downloaded and hashed", printed)
+        self.out.unlink()
+        bare.by_url[entries[4]["url"]] = (entries[4]["size"], "f" * 64)
+        code, printed = self.sign(release=bare)
+        self.assertIn("nothing was signed", str(code))
+        self.assertFalse(self.out.exists())
+
+    def test_a_build_that_did_not_finish_or_a_missing_release_is_not_signed(self):
+        unfinished = Release(self.document)
+        unfinished.unsigned = {"name": "something-else"}
+        code, _ = self.sign(release=unfinished)
+        self.assertIn("has no regions.unsigned.json", str(code))
+        with contextlib.ExitStack() as stack:
+            for patch in self.release.patches():
+                stack.enter_context(patch)
+            code, _ = run(sign_manifest, "--key", self.key_file, "--release", "2020-01-01-europe", "--repo", support.REPO,
+                          "--out", self.out)
+        self.assertIn("has no release 2020-01-01-europe", str(code))
+        self.assertFalse(self.out.exists())
+
+    def test_keys_that_are_not_ed25519_pem_are_refused_without_quoting_them(self):
+        other = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+        locked = self.key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                        serialization.BestAvailableEncryption(b"password"))
+        cases = {"not an Ed25519 key": other, "not an unencrypted private key in PEM": locked,
+                 "not an unencrypted private key in PEM ": b"garbage-that-is-secret"}
+        for expected, content in cases.items():
+            path = self.root / "bad.pem"
+            path.write_bytes(content)
+            path.chmod(0o600)
+            code, printed = self.sign(key=path)
+            self.assertIn(expected.strip(), str(code))
+            self.assertNotIn("garbage-that-is-secret", printed)
+            self.assertFalse(self.out.exists())
+        code, _ = self.sign(key=self.root / "missing.pem")
+        self.assertIn("cannot be read", str(code))
+
+    def test_a_key_file_others_can_read_gets_a_warning(self):
+        self.key_file.chmod(0o644)
+        code, printed = self.sign()
+        self.assertEqual(code, 0)
+        self.assertIn("can be read by other users", printed)
+
+
+class VerifyTest(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.root = Path(self.folder.name)
+        self.document = support.built_manifest(["liechtenstein"])
+        self.unsigned = self.root / "regions.unsigned.json"
+        self.unsigned.write_text(manifest.serialize(self.document), encoding="utf-8")
+
+    def test_an_unsigned_manifest_is_checked_for_its_format_only(self):
+        code, printed = run(verify_manifest, self.unsigned, "--unsigned")
+        self.assertEqual(code, 0, printed)
+        self.assertIn("the format is right", printed)
+        self.assertIn("1 regions and 1 headings, 4 files", printed)
+
+    def test_a_broken_unsigned_manifest_fails(self):
+        broken = dict(self.document, format=2)
+        self.unsigned.write_text(manifest.serialize(broken))
+        code, _ = run(verify_manifest, self.unsigned, "--unsigned")
+        self.assertIn("format is 2", str(code))
+
+    def test_signed_and_unsigned_are_not_mixed_up(self):
+        code, _ = run(verify_manifest, self.unsigned)
+        self.assertIn("either --public-key", str(code))
+        code, _ = run(verify_manifest, self.unsigned, "--unsigned", "--public-key", self.unsigned)
+        self.assertIn("either --public-key", str(code))
+        public = self.root / "key.pub"
+        public.write_text(base64.b64encode(bytes(32)).decode())
+        code, _ = run(verify_manifest, self.unsigned, "--public-key", public)
+        self.assertIn("not a signed manifest", str(code))
+
+    def test_a_mirror_folder_is_compared_file_by_file(self):
+        mirror = self.root / "mirror"
+        mirror.mkdir()
+        import hashlib
+
+        document = json.loads(json.dumps(self.document))
+        for _, entry in manifest.files_of(document):
+            data = entry["url"].encode()
+            (mirror / manifest.file_name(entry["url"])).write_bytes(data)
+            entry["size"], entry["sha256"] = len(data), hashlib.sha256(data).hexdigest()
+        self.unsigned.write_text(manifest.serialize(document))
+        code, printed = run(verify_manifest, self.unsigned, "--unsigned", "--files", mirror, "--all-files")
+        self.assertEqual(code, 0, printed)
+        self.assertIn("4 files in", printed)
+
+        (mirror / "liechtenstein.openmaptiles.pmtiles").write_bytes(b"x" * len(document["regions"][1]["files"]["tiles"]["url"]))
+        (mirror / "world.osm-vector.pmtiles").write_bytes(b"short")
+        (mirror / "boundaries-europe.geojson.gz").unlink()
+        code, printed = run(verify_manifest, self.unsigned, "--unsigned", "--files", mirror)
+        self.assertIn("2 checks failed", str(code))
+        self.assertIn("does not have the manifest's SHA-256", printed)
+        self.assertIn("world.osm-vector.pmtiles is 5 bytes", printed)
+        self.assertIn("1 not there", printed)
+        code, printed = run(verify_manifest, self.unsigned, "--unsigned", "--files", mirror, "--all-files")
+        self.assertIn("3 checks failed", str(code))
+
+    def test_a_release_is_compared_like_before_signing(self):
+        document = support.built_manifest()
+        self.unsigned.write_text(manifest.serialize(document))
+        fake = Release(document)
+        with contextlib.ExitStack() as stack:
+            for patch in fake.patches():
+                stack.enter_context(patch)
+            code, printed = run(verify_manifest, self.unsigned, "--unsigned", "--release", support.TAG, "--repo", support.REPO)
+            self.assertEqual(code, 0, printed)
+            self.assertIn(f"every file matches release {support.TAG}", printed)
+            fake.assets.pop()
+            code, printed = run(verify_manifest, self.unsigned, "--unsigned", "--release", support.TAG, "--repo", support.REPO)
+            self.assertIn("1 checks failed", str(code))
+
+
+if __name__ == "__main__":
+    unittest.main()
