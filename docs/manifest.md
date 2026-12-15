@@ -51,6 +51,7 @@ line.
         "lake-centerlines": {"size": 67884453, "sha256": "...", "modified": "Wed, 11 Nov 2026 10:40:05 GMT"}
       }
     },
+    "search": {"schema": "pubky-maps-search@1", "tool": "pyosmium@4.4.0"},
     "boundaries": {"release": "2026-12-13"}
   },
   "boundaries": {
@@ -79,7 +80,8 @@ line.
       "data": "2026-12-12T21:21:21Z",
       "extract": {"size": 553340901, "sha256": "..."},
       "files": {
-        "tiles": {"url": ".../switzerland.openmaptiles.pmtiles", "size": 348605906, "sha256": "..."}
+        "tiles": {"url": ".../switzerland.openmaptiles.pmtiles", "size": 348605906, "sha256": "..."},
+        "search": {"url": ".../switzerland.search.db", "size": 137576448, "sha256": "..."}
       }
     }
   ]
@@ -88,7 +90,8 @@ line.
 
 A build with the VersaTiles builder has the same shape. Its `sources` has `tiles` (`shortbread@1.1`)
 and `landcover` (`versatiles/landcover@1.0`), each with the planet file's `release`; its regions
-have `files.tiles` and `files.landcover`, the planet's `data` time, and no `extract`.
+have `files.tiles` and `files.landcover`, the planet's `data` time, and no `extract` and no
+`files.search`.
 
 ### Top level
 
@@ -122,7 +125,7 @@ app accepts a downloaded file only with this size and SHA-256, wherever it came 
 
 | Name | Value |
 | --- | --- |
-| `<kind>.schema` | The schema of the tiles, with its version, such as `openmaptiles@3.16.0` or `shortbread@1.1`. The app draws a kind with the style for its schema. |
+| `<kind>.schema` | The schema of the files, with its version, such as `openmaptiles@3.16.0` or `shortbread@1.1` for tiles and `pubky-maps-search@1` for search files. The app draws tiles with the style for their schema, and reads a search file only in a format it knows. |
 | `<kind>.tool` | What made the files, with its version, such as `planetiler@0.11.2`. |
 | `<kind>.release` | When the source the files were cut from was built (VersaTiles' planet files only). |
 | `tiles.inputs` | With Planetiler: the inputs besides each region's extract, with their sizes and SHA-256. For people; the app ignores it. |
@@ -150,9 +153,10 @@ Every file of a kind in the manifest was made by the same tool from the same bui
   | --- | --- |
   | `tiles` | The map: PMTiles 3, gzip, vector tiles in `sources.tiles.schema`, zoom 0 to 14. Always there. |
   | `landcover` | The land cover: PMTiles 3, gzip, zoom 0 to 10. Only from the VersaTiles builder; the OpenMapTiles schema has land cover in `tiles`. |
+  | `search` | [The search file](search.md): an SQLite database of the region's named places, addresses and place details, built from the region's extract. Only from the Planetiler builder. Every region of a build has one, or none has. |
 
-  A later build may add kinds, such as a search index or routing data, each with its entry in
-  `sources`. A kind a build does not make is left out.
+  A later build may add kinds, such as routing data, each with its entry in `sources`. A kind a
+  build does not make is left out.
 - Regions of one build may hold data of different days: Geofabrik makes each extract on its own.
 - A region's file changed when its `sha256` did.
 - A tile at the border of a region holds what the region's extract holds: the region and the strip

@@ -1,7 +1,7 @@
 name: test
-# The pipeline's unit tests: region list, job planning, the pack checks (format, size limit),
-# manifest writing and checking, the release upload, and signing and verifying with a throwaway key.
-# No test needs a network or a secret.
+# The pipeline's unit tests: region list, job planning, the pack checks (format, size limit), the
+# search file read from a made-up extract, manifest writing and checking, the release upload, and
+# signing and verifying with a throwaway key. No test needs a network or a secret.
 on:
   pull_request:
   push:
@@ -19,16 +19,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: install cryptography (pinned)
+      - name: install cryptography and pyosmium (pinned)
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes -r requirements-ci.txt
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --no-deps --require-hashes -r requirements-search.txt
       - name: unit tests
         run: |
-          "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tests -v
+          "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tests -v 2> "$RUNNER_TEMP/tests.log" || { cat "$RUNNER_TEMP/tests.log"; exit 1; }
+          cat "$RUNNER_TEMP/tests.log"
+          # The search file's tests read an extract with pyosmium: none of them may be skipped here.
+          # A run with a skipped test ends with "OK (skipped=1)".
+          if [ "$(tail -n 1 "$RUNNER_TEMP/tests.log")" != OK ]; then echo "::error::tests were skipped"; exit 1; fi
       - name: the scripts start with only the standard library
         # The build's jobs run them with the runner's own python3, without the virtual environment.
         run: |
-          for script in list_regions update_index fetch_inputs plan_build open_release build_packs build_finish verify_manifest sign_manifest rerun_unreachable; do
+          for script in list_regions update_index fetch_inputs plan_build open_release build_packs build_search build_finish verify_manifest sign_manifest rerun_unreachable; do
             python3 -I "scripts/$script.py" --help > /dev/null
           done

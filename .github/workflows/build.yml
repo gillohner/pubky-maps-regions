@@ -8,8 +8,9 @@ name: build
 #           (scripts/fetch_inputs.py)
 #   packs   one job per list of regions, one region after the other (scripts/build_packs.py):
 #           planetiler (default): the region's OpenStreetMap extract from Geofabrik, built into
-#           OpenMapTiles tiles; versatiles (fallback): two packs cut from VersaTiles' planet
-#           files. Each pack is checked, uploaded and deleted before the next region.
+#           OpenMapTiles tiles and, with pyosmium, into the region's search file; versatiles
+#           (fallback): two packs cut from VersaTiles' planet files, and no search file. Each
+#           file is checked, uploaded and deleted before the next region.
 #   finish  the world pack (VersaTiles, zoom 0 to 6), the boundaries file and regions.unsigned.json,
 #           compared with the release's files before it is uploaded (scripts/build_finish.py);
 #           then a signing rehearsal with a key made for this run only
@@ -31,6 +32,7 @@ on:
       - data/**
       - scripts/**
       - requirements-ci.txt
+      - requirements-search.txt
   schedule:
     - cron: "23 4 3 * *"
   workflow_dispatch:
@@ -76,16 +78,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Liechtenstein with Planetiler, the world pack and the boundaries, and the manifest
+      - name: install pyosmium (pinned), which reads the extract for the search file
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --no-deps --require-hashes -r requirements-search.txt
+      - name: Liechtenstein with Planetiler and its search file, the world pack and the boundaries, and the manifest
         run: |
           work="$RUNNER_TEMP/work" out="$RUNNER_TEMP/planetiler" inputs="$RUNNER_TEMP/inputs"
           python3 -I scripts/plan_build.py --out plan --work "$work" --regions liechtenstein
           python3 -I scripts/fetch_inputs.py --out "$inputs"
           cp "$inputs/inputs.json" plan/
-          python3 -I scripts/build_packs.py --regions liechtenstein --index plan/index-v1.json --out "$out" --work "$work" \
-            --inputs "$inputs" --plan plan
+          "$RUNNER_TEMP/venv/bin/python" -I scripts/build_packs.py --regions liechtenstein --index plan/index-v1.json \
+            --out "$out" --work "$work" --inputs "$inputs" --plan plan
           python3 -I scripts/build_finish.py --plan plan --facts "$out/packs.json" --out "$out" --work "$work"
           python3 -I scripts/verify_manifest.py "$out/regions.unsigned.json" --unsigned --files "$out" --all-files
+          grep -q '"search":{"url":"[^"]*/liechtenstein.search.db"' "$out/regions.unsigned.json"
       - name: Liechtenstein with the VersaTiles cut (the fallback)
         run: |
           work="$RUNNER_TEMP/work" out="$RUNNER_TEMP/versatiles"
@@ -202,6 +209,11 @@ jobs:
           path: facts/
           key: facts-${{ github.run_id }}-${{ matrix.chunk }}-${{ github.run_attempt }}
           restore-keys: facts-${{ github.run_id }}-${{ matrix.chunk }}-
+      - name: install pyosmium (pinned), which reads the extracts for the search files
+        if: needs.plan.outputs.builder == 'planetiler'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --no-deps --require-hashes -r requirements-search.txt
       - name: build, check and upload the packs
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -215,9 +227,13 @@ jobs:
           nproc; free -g | head -2
           args=(--regions "$REGIONS" --index plan/index-v1.json --builder "$BUILDER" --out "$RUNNER_TEMP/out"
                 --work "$RUNNER_TEMP/work" --facts "facts/packs-$CHUNK.json" --upload --tag "$TAG" --resume)
-          if [ "$BUILDER" = planetiler ]; then args+=(--inputs "$RUNNER_TEMP/inputs" --plan plan); fi
+          python=python3
+          if [ "$BUILDER" = planetiler ]; then
+            args+=(--inputs "$RUNNER_TEMP/inputs" --plan plan)
+            python="$RUNNER_TEMP/venv/bin/python"
+          fi
           if [ "$TEST" = true ]; then args+=(--test); fi
-          python3 -I scripts/build_packs.py "${args[@]}"
+          "$python" -I scripts/build_packs.py "${args[@]}"
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: always()
         with:

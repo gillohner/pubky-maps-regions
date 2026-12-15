@@ -125,6 +125,7 @@ SOURCES = {
                    "2026-10-19T00:00:04Z"),
     "landcover-vector": ("landcover", {"schema": "versatiles/landcover@1.0", "tool": "versatiles@5.17.1",
                                        "release": "2026-11-02"}, None),
+    "search": ("search", {"schema": "pubky-maps-search@1", "tool": "pyosmium@4.4.0"}, "2026-12-12T21:21:21Z"),
 }
 
 
@@ -137,10 +138,13 @@ def pack_facts(name: str, size: int = 1000, output: str = "openmaptiles", sha: s
             "tiles": 7, "source": dict(source), "data": data}
 
 
-def region_packs(region_id: str, size: int = 1000, builder: str = "planetiler") -> dict:
+def region_packs(region_id: str, size: int = 1000, builder: str = "planetiler", search: bool = False) -> dict:
     stem = region_id.replace("/", "-")
     if builder == "planetiler":
-        return {"openmaptiles": pack_facts(f"{stem}.openmaptiles.pmtiles", size)}
+        packs = {"openmaptiles": pack_facts(f"{stem}.openmaptiles.pmtiles", size)}
+        if search:
+            packs["search"] = pack_facts(f"{stem}.search.db", size // 4 + 1, "search")
+        return packs
     return {"osm-vector": pack_facts(f"{stem}.osm-vector.pmtiles", size, "osm-vector"),
             "landcover-vector": pack_facts(f"{stem}.landcover-vector.pmtiles", size // 10 + 1, "landcover-vector")}
 
@@ -253,3 +257,20 @@ def fake_inputs(folder: Path) -> tuple[Path, list, dict]:
         facts[name] = {"url": f"https://inputs.example/{file}", "size": len(data),
                        "sha256": hashlib.sha256(data).hexdigest(), "modified": None}
     return folder, pins, facts
+
+
+def fake_search(extract: Path, region_id: str, out_dir: Path) -> dict:
+    """A stand-in for search.build: a real search file of one town, written without reading the extract."""
+    from regionpacks import search
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    assert Path(extract).exists(), "the search file is built while the extract is still there"
+    path = out_dir / search.file_name(region_id)
+    place = {"name": f"Town of {region_id}", "alt": None, "osm_type": 0, "osm_id": 1, "key": "place", "value": "town",
+             "lat": 470_000_000, "lon": 80_000_000, "line": 0, "address": None}
+    search.write(path, region_id, {"data": OMT_METADATA["planetiler:osm:osmosisreplicationtime"], "places": [place],
+                                   "lines": [], "addresses": [], "details": []})
+    facts = search.check(path, region_id)
+    facts["seconds"] = 0.1
+    return facts

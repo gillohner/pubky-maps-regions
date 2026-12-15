@@ -110,6 +110,47 @@ class BuildTest(unittest.TestCase):
         with self.assertRaises(manifest.ManifestError):
             self.build(facts, listed=listed, extracts={r.id: support.extract_facts(r.id) for r in packs})
 
+    def with_search(self, packs: dict | None = None) -> dict:
+        listed, built = geofabrik.Index(support.small_index()).selection("europe", None)
+        packs = packs or {r.id: support.region_packs(r.id, search=True) for r in built}
+        edges = {"name": "boundaries-europe.geojson.gz", "size": 300, "sha256": "ab" * 32}
+        return manifest.build(listed, packs, support.world_packs(), 6, edges, "2026-12-13", "2026-12-13T04:10:00Z",
+                              lambda name: manifest.release_url(support.REPO, support.TAG, name),
+                              extracts={r.id: support.extract_facts(r.id) for r in built}, inputs=support.INPUTS)
+
+    def test_a_region_with_a_search_file_names_it_and_what_made_it(self):
+        built = self.with_search()
+        self.assertEqual(built["sources"]["search"], {"schema": "pubky-maps-search@1", "tool": "pyosmium@4.4.0"})
+        self.assertNotIn("inputs", built["sources"]["search"])
+        swiss = next(r for r in built["regions"] if r["id"] == "switzerland")
+        self.assertEqual(list(swiss["files"]), ["tiles", "search"])
+        self.assertEqual(swiss["files"]["search"], {
+            "url": "https://github.com/someone/regions/releases/download/2026-12-13-europe/switzerland.search.db",
+            "size": 251, "sha256": support.pack_facts("switzerland.search.db")["sha256"]})
+        self.assertEqual(manifest.validate(built), [])
+        self.assertEqual(manifest.unsignable(built), [])
+        self.assertEqual(len(manifest.files_of(built)), 3 + 2 * 4)
+
+    def test_a_search_file_for_some_regions_only_is_refused(self):
+        listed, built = geofabrik.Index(support.small_index()).selection("europe", None)
+        packs = {r.id: support.region_packs(r.id, search=r.id != "berlin") for r in built}
+        with self.assertRaises(manifest.ManifestError) as raised:
+            self.with_search(packs)
+        self.assertIn("berlin has no search pack", str(raised.exception))
+
+    def test_search_files_of_two_formats_are_refused(self):
+        listed, built = geofabrik.Index(support.small_index()).selection("europe", None)
+        packs = {r.id: support.region_packs(r.id, search=True) for r in built}
+        packs["berlin"]["search"]["source"]["schema"] = "pubky-maps-search@2"
+        with self.assertRaises(manifest.ManifestError) as raised:
+            self.with_search(packs)
+        self.assertIn("the search files of the regions come from different builds", str(raised.exception))
+
+    def test_a_manifest_that_names_search_files_must_say_what_made_them(self):
+        built = self.with_search()
+        del built["sources"]["search"]
+        self.assertEqual(manifest.validate(built), ["sources search: missing"])
+
     def test_regions_of_one_planetiler_build_may_hold_data_of_different_days(self):
         listed, packs = geofabrik.Index(support.small_index()).selection("europe")
         facts = {r.id: support.region_packs(r.id) for r in packs}
