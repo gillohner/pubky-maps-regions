@@ -101,6 +101,7 @@ A test build with search files (2026-12-15, Planetiler) took on a runner, for ea
 | --- | --- | --- | --- | --- | --- | --- |
 | Liechtenstein | 3.5 MB | 30 s | 2.4 MB | 6 s | 0.8 MB | 1 s |
 | Tübingen | 129.6 MB | 300 s | 83.0 MB | 65 s | 31.0 MB | 52 s |
+| Karlsruhe | 155.9 MB | 220 s | 87.1 MB | 88 s | 43.4 MB | 80 s |
 | Freiburg | 161.1 MB | 257 s | 103.2 MB | 77 s | 37.9 MB | 58 s |
 | Stuttgart | 213.2 MB | 312 s | 128.9 MB | 102 s | 55.9 MB | 112 s |
 | Switzerland | 553.5 MB | 946 s | 348.7 MB | 147 s | 136.4 MB | 182 s |
