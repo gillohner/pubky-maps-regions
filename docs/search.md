@@ -29,7 +29,7 @@ This page describes format 1: what goes into the file, its tables, and the rules
 | Places | Every node, way and multipolygon relation with a `name` and a tag that says what it is (see [Kinds](#kinds)) |
 | Streets and waterways | Every way with a `name` and `highway` (except `bus_stop`, `platform`, `services`, `rest_area`, `construction`, `proposed`, `elevator`, `corridor`, `razed` and `abandoned`), or `waterway` of `river`, `canal` or `stream`, merged as described in [Streets](#streets) |
 | Addresses | Every element with `addr:housenumber` and `addr:street`, or `addr:place` where it has no street |
-| Details | For every element with a `name`: the tags of [Details](#details) it has |
+| Details | For every node, way and relation with a `name`: the tags of [Details](#details) it has. A relation that is no area (a site, a route, a stop area) has no point and is no place, but keeps its details |
 
 A way's place is at the middle of its nodes, a relation's at the middle of the nodes of its outer
 ring with the most nodes. Text is kept as OpenStreetMap has it, without control characters, without
@@ -233,15 +233,15 @@ Built on 2026-12-15 from Geofabrik's extracts of 2026-12-13:
 
 | Region | Extract | Search file | Gzipped | Places | Addresses | With details | Peak memory |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Liechtenstein | 3.5 MB | 0.8 MB | 0.4 MB | 3,237 | 12,561 | 1,468 | 0.1 GB |
-| Switzerland | 553.5 MB | 136.4 MB | 66.7 MB | 612,758 | 2,193,551 | 217,202 | 1.7 GB |
-| Baden-Württemberg (its four parts as one extract) | 656.3 MB | 167.3 MB | 81.3 MB | 719,476 | 2,868,599 | 274,230 | 1.9 GB |
+| Liechtenstein | 3.5 MB | 0.8 MB | 0.4 MB | 3,237 | 12,561 | 1,819 | 0.1 GB |
+| Switzerland | 553.5 MB | 137.6 MB | 67.0 MB | 612,758 | 2,193,551 | 240,379 | 1.7 GB |
+| Baden-Württemberg (its four parts as one extract) | 656.3 MB | 169.5 MB | 81.7 MB | 719,476 | 2,868,599 | 312,268 | 1.9 GB |
 
 - A search file is about a quarter of its extract (23 to 26 % for these three). Europe's extracts
   are 33.0 GB, so by that share its search files come to about 8 GB, 4 GB gzipped; the largest
   extract, Sweden's 1.1 GB, gives a file far under the 2 GiB a release file may have.
 - Where the bytes go, in Switzerland's file: addresses 40 MB (18 bytes each), places 31 MB, the
-  word tables 32 MB, details 17 MB, the index of kinds 9 MB.
+  word tables 32 MB, details 18 MB, the index of kinds 9 MB.
 - The build reads the extract twice (once for the relations of multipolygons) on one thread, and
   writes the file in about a fifth of the time. Build times on a runner are in
   [The pipeline](pipeline.md#what-a-build-does).
@@ -280,7 +280,7 @@ anywhere else, install it with `pip install --no-deps osmium==4.4.0`.
    The command prints the file's facts and ends with one line:
 
    ```text
-   liechtenstein.search.db: 0.8 MB, 3237 places (1284 streets and waterways), 12561 addresses, 1468 with details, 1 s
+   liechtenstein.search.db: 0.8 MB, 3237 places (1284 streets and waterways), 12561 addresses, 1819 with details, 1 s
    ```
 
 3. Look into it with any SQLite tool:

@@ -566,16 +566,24 @@ def read_extract(pbf: Path) -> dict:
     lines: list[_Line] = []
     addresses = Spool(8)
     details: list[tuple[int, int, str]] = []
+    detailed_relations: set[int] = set()
     counts = {"nodes": 0, "ways": 0, "relations": 0}
+
+    def keep_details(osm_type: int, osm_id: int, tags: dict[str, str]) -> None:
+        """A relation is read as itself and, when it is an area, once more as the area: its details are kept once."""
+        facts = details_of(tags)
+        if not facts or (osm_type == RELATION and osm_id in detailed_relations):
+            return
+        if osm_type == RELATION:
+            detailed_relations.add(osm_id)
+        details.append((osm_id, osm_type, json.dumps(facts, ensure_ascii=False, separators=(",", ":"))))
 
     def element(osm_type: int, osm_id: int, tags: dict[str, str], point, way_points: array | None) -> None:
         """point: () -> (lat, lon) in 1e-7 degrees, asked only when the element is kept."""
         name = clean(tags.get("name"))
         located = None
         if name is not None:
-            facts = details_of(tags)
-            if facts:
-                details.append((osm_id, osm_type, json.dumps(facts, ensure_ascii=False, separators=(",", ":"))))
+            keep_details(osm_type, osm_id, tags)
             line = line_of(tags) if osm_type == WAY and way_points is not None else None
             kind = None if line is not None else kind_of(tags)
             if kind is not None and kind[0] == "place" and osm_type == RELATION and "boundary" in tags:
@@ -619,6 +627,12 @@ def read_extract(pbf: Path) -> dict:
                 points = _way_points(item.nodes)
                 if points is not None:
                     element(WAY, item.id, _tags(item), lambda: _centre(points), points)
+            elif item.is_relation():
+                # Every named relation keeps its details, as the app's Overpass query for a custom area
+                # answers them. One that is no area (a site, a stop area) has no point: it is no place.
+                tags = _tags(item)
+                if clean(tags.get("name")) is not None:
+                    keep_details(RELATION, item.id, tags)
             elif item.is_area() and not item.from_way():
                 counts["relations"] += 1
                 rings = [_way_points(ring) for ring in item.outer_rings()]

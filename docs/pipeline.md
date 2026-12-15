@@ -95,7 +95,8 @@ each runner, which was 75 % of the jobs' time. Sweden's pack (1.70 GB) is the la
 could not reach Geofabrik's server, and it took six attempts until every job had one that could.
 With VersaTiles the same regions were 439 files and 26.7 GB, built in 57 minutes.
 
-A test build with search files (2026-12-15, Planetiler) took on a runner, for each region:
+A test build with search files (2026-12-15, Planetiler; before the details of relations that are
+no areas were kept, which add 1.2 MB to Switzerland's file) took on a runner, for each region:
 
 | Region | Extract | Download | Map file | Planetiler | Search file | pyosmium |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -107,8 +108,9 @@ A test build with search files (2026-12-15, Planetiler) took on a runner, for ea
 | Switzerland | 553.5 MB | 946 s | 348.7 MB | 147 s | 136.4 MB | 182 s |
 
 Beyond Liechtenstein the search file takes 0.8 to 1.2 times as long as the tiles, 0.3 to 0.5 s for each MB of
-extract. For Europe's 33.0 GB of extracts that is 3 to 5 hours of runner time, spread over the 16
-jobs; the download stays the largest part of a job.
+extract. For Europe's 33.0 GB of extracts that is 3 to 5 hours of runner time: 11 to 19 minutes
+more for each of the 16 jobs, whose limit is 350 minutes. The download stays the largest part of a
+job.
 
 ### When something fails
 

@@ -506,6 +506,47 @@ class ExtractTest(unittest.TestCase):
         self.assertEqual(details[(0, 21)], {"opening_hours": "Mo-Su 16:00-24:00"})
         self.assertEqual(details[(0, 12)], {"website": "https://name.example"}, "a named element that is no place")
 
+    def test_a_named_relation_that_is_no_area_keeps_its_details(self):
+        import osmium
+
+        with tempfile.TemporaryDirectory() as folder:
+            extract = Path(folder) / "site.osm.pbf"
+            header = osmium.io.Header()
+            header.set("osmosis_replication_timestamp", "2026-12-01T21:20:59Z")
+            writer = osmium.SimpleWriter(str(extract), header=header)
+            try:
+                writer.add_node(osmium.osm.mutable.Node(id=1, location=(8.0, 47.0), version=1,
+                                                         tags={"name": "Campus Nord", "amenity": "university"}))
+                writer.add_relation(osmium.osm.mutable.Relation(
+                    id=300, members=[("n", 1, "label")], version=1,
+                    tags={"type": "site", "name": "Campus", "website": "https://campus.example",
+                          "opening_hours": "Mo-Fr 08:00-18:00"}))
+                writer.add_relation(osmium.osm.mutable.Relation(
+                    id=301, members=[("n", 1, "stop")], version=1, tags={"type": "public_transport", "name": "Campus"}))
+                writer.add_relation(osmium.osm.mutable.Relation(
+                    id=302, members=[("n", 1, "")], version=1, tags={"type": "site", "website": "https://unnamed.example"}))
+            finally:
+                writer.close()
+            search.build(extract, "site", Path(folder))
+            found = rows(Path(folder) / "site.search.db", "SELECT osm_id, osm_type, facts FROM details")
+            self.assertEqual([(osm_id, osm_type) for osm_id, osm_type, _ in found], [(300, 2)])
+            self.assertEqual(json.loads(found[0][2]),
+                             {"opening_hours": "Mo-Fr 08:00-18:00", "website": "https://campus.example"})
+            # Without a point it is no place: only its page, opened from elsewhere, has the details.
+            self.assertEqual(rows(Path(folder) / "site.search.db", "SELECT name FROM place"), [("Campus Nord",)])
+
+    def test_a_damaged_extract_is_a_failed_pack_and_leaves_no_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            damaged = Path(folder) / "cut.osm.pbf"
+            whole = EXTRACT.read_bytes()
+            damaged.write_bytes(whole[:len(whole) * 2 // 3])
+            out = Path(folder) / "out"
+            out.mkdir()
+            with self.assertRaises(cut.PackError) as raised:
+                search.build(damaged, "cut", out)
+            self.assertIn("cut.search.db could not be built", str(raised.exception))
+            self.assertEqual(list(out.iterdir()), [])
+
     def test_places_are_numbered_in_the_order_of_the_grid(self):
         places = self.rows("SELECT id, lat, lon FROM place ORDER BY id")
         self.assertEqual([place[0] for place in places], list(range(1, len(places) + 1)))
