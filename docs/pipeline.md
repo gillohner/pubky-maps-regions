@@ -14,7 +14,7 @@ the app see the build.
 | Made from | the region's OpenStreetMap extract from Geofabrik, downloaded once | VersaTiles' planet files, read over HTTP range requests |
 | Built with | [Planetiler](https://github.com/onthegomap/planetiler) 0.11.2 | `versatiles convert` and `pmtiles extract` |
 | Schema | OpenMapTiles, as the app's online map | Shortbread |
-| Files per region | `<region>.openmaptiles.pmtiles` (zoom 0 to 14) | `<region>.osm-vector.pmtiles` (0 to 14) and `<region>.landcover-vector.pmtiles` (0 to 10) |
+| Files per region | `<region>.openmaptiles.pmtiles` (zoom 0 to 14) and `<region>.search.db` ([the search file](search.md)) | `<region>.osm-vector.pmtiles` (0 to 14) and `<region>.landcover-vector.pmtiles` (0 to 10) |
 | Data | Geofabrik's extract of the day, so every build is new | the planet files' build, rebuilt a few times a year |
 | Release tag | `<date>-<continent>` | `<date>-<continent>-versatiles` |
 
@@ -25,8 +25,9 @@ With either builder:
   world needs the planet's extract (about 86 GB) and much more memory and disk than a runner has.
 - A release holds the packs of one builder only and says which in its text (`Builder: …`).
 
-With Planetiler, the same extract a region's tiles come from is what its search file and routing
-data are to be built from, in the same job, so all of a region's files hold the same day's data.
+With Planetiler, the extract a region's tiles come from is also what its search file is built
+from, in the same job, and what its routing data is to be built from, so all of a region's files
+hold the same day's data.
 
 ## What a build does
 
@@ -58,14 +59,20 @@ The workflow [`build.yml`](../.github/workflows/build.yml) has three kinds of jo
    and checks Planetiler's inputs against the plan. Then, for each region:
    1. With Planetiler: the region's extract is downloaded from Geofabrik and compared with
       Geofabrik's MD5 sum (read once more if the sum is of the next day's extract). Planetiler then
-      builds the tiles that touch the region's polygon, offline, and the extract is deleted.
+      builds the tiles that touch the region's polygon, offline. Then
+      [pyosmium](https://osmcode.org/pyosmium/) reads the same extract once more for the region's
+      [search file](search.md), and the extract is deleted.
       With VersaTiles, for each of the two tile sets: `versatiles convert --bbox … --compress gzip`
       reads the bounding box of the region's polygon out of the planet file, and
       `pmtiles extract --region` keeps the tiles that touch the polygon.
    2. The pack is checked: PMTiles 3, gzip tiles and directories, vector tiles, zoom 0 to 14
       (land cover: 0 to 10), at least one tile, and **under 2 GiB**, the limit for a release file.
-      A pack that fails a check fails its region loudly and is not uploaded.
-   3. The pack is hashed, uploaded and deleted, so a runner's disk holds one region at a time.
+      A pack that fails a check fails its region loudly and is not uploaded. The search file is
+      checked too: an SQLite database of the format's application id and version, not in
+      write-ahead mode, for this region, with the time of its data, as many places, addresses and
+      details as it says, at least one place, and under 2 GiB. A region whose search file fails is
+      not uploaded at all: a region is its map and its search file.
+   3. Each file is hashed, uploaded and deleted, so a runner's disk holds one region at a time.
       GitHub answers an upload with the size and SHA-256 it stored; both must match the local file.
 3. **finish** (`scripts/build_finish.py`)
    - Checks the release as `plan` did, then cuts the world pack (zoom 0 to 6) and writes the
@@ -231,25 +238,33 @@ python3 scripts/verify_manifest.py out/regions.unsigned.json --unsigned --files 
 With `--builder versatiles` on `plan_build.py` and `build_packs.py`, leave out `fetch_inputs.py`,
 `--inputs` and `--plan`.
 
-`out/` then holds the packs, the world pack, the boundaries file and `regions.unsigned.json`. The
-manifest's addresses are those the files would have in the plan's release.
+Run `build_packs.py` with a Python that has pyosmium (see
+[Build one yourself](search.md#build-one-yourself)), or with `--no-search` for a manifest without
+search files.
+
+`out/` then holds the packs, the search files, the world pack, the boundaries file and
+`regions.unsigned.json`. The manifest's addresses are those the files would have in the plan's
+release.
 
 ## Tests
 
 ```sh
 pip install cryptography
+pip install --no-deps osmium==4.4.0
 python3 -m unittest discover -s tests
 ```
 
-The tests need no network. They use stand-ins for the two tools and for GitHub, and sign and verify
-with a key made in the test. [`test.yml`](../.github/workflows/test.yml) runs them on every pull
-request.
+The tests need no network. They use stand-ins for the tools and for GitHub, and sign and verify
+with a key made in the test. The search file's tests read a made-up extract of a town that does
+not exist (`tests/fixtures/search/seldwyla.osm.pbf`, written by `make_fixture.py` beside it) with
+pyosmium; without pyosmium they are skipped. [`test.yml`](../.github/workflows/test.yml) runs all of
+them on every pull request, with the pinned pyosmium, and fails when one was skipped.
 
-A pull request that changes the pipeline (`scripts/`, `data/`, `build.yml` or
-`requirements-ci.txt`) also runs `build.yml`'s job `rehearsal`: it builds Liechtenstein with each
-builder from the real sources with the pinned tools (Planetiler from Geofabrik's extract, and the
-VersaTiles cut), cuts the world pack, writes the boundaries and both manifests, and checks the
-files against them. It uploads nothing and its token can only read.
+A pull request that changes the pipeline (`scripts/`, `data/`, `build.yml`, `requirements-ci.txt`
+or `requirements-search.txt`) also runs `build.yml`'s job `rehearsal`: it builds Liechtenstein with
+each builder from the real sources with the pinned tools (Planetiler and the search file from
+Geofabrik's extract, and the VersaTiles cut), cuts the world pack, writes the boundaries and both
+manifests, and checks the files against them. It uploads nothing and its token can only read.
 
 ## Change a pinned tool
 
@@ -261,3 +276,8 @@ version (the manifest's `schema`) is what the app's style must draw.
 Natural Earth's 22 files are pinned in `scripts/regionpacks/planetiler.py`, as Planetiler 0.11.2
 reads them. When a newer Planetiler reads other files, list them there with their sizes and
 SHA-256; `fetch_inputs.py` refuses any file that is not the pinned one.
+
+pyosmium is pinned in `requirements-search.txt` by version and by the SHA-256 of its wheel for
+Python 3.12 on Linux x86-64, and `PYOSMIUM` in `scripts/regionpacks/search.py` names the same
+version (a test compares them). To move to another version, change both and run the tests: the
+search file of the made-up extract must still hold the same places.

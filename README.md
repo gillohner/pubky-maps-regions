@@ -13,6 +13,7 @@ largest (Sweden) 1.7 GB. The packs are the files of this repository's
 | File | What it is |
 | --- | --- |
 | `<region>.openmaptiles.pmtiles` | The region's map: vector tiles in the OpenMapTiles schema, zoom 0 to 14, built from the region's OpenStreetMap extract |
+| `<region>.search.db` | The region's search: its named places, its addresses by street and house number, and the details of its places (opening hours, phone, website), built from the same extract |
 | `world.osm-vector.pmtiles`, `world.landcover-vector.pmtiles` | The whole world at zoom 0 to 6 in the Shortbread schema, with land cover: the map around the regions |
 | `boundaries-<continent>.geojson.gz` | The polygon of every region, to find the region a place is in |
 | `regions.unsigned.json` | The manifest as the build wrote it: every region and file with its size and SHA-256 |
@@ -28,6 +29,8 @@ largest (Sweden) 1.7 GB. The packs are the files of this repository's
 - A fallback builder cuts packs from VersaTiles' planet files instead, in the Shortbread schema
   (`<region>.osm-vector.pmtiles` and `<region>.landcover-vector.pmtiles`); see
   [The pipeline](docs/pipeline.md#the-two-builders).
+- The search file is an SQLite database the app reads where it lies;
+  [The search file](docs/search.md) describes it. The fallback builder makes none.
 - [The manifest](docs/manifest.md) describes `regions.json`, and
   [The pipeline](docs/pipeline.md) how a release is built, signed and published.
 
@@ -36,6 +39,8 @@ largest (Sweden) 1.7 GB. The packs are the files of this repository's
 - **Map data:** OpenStreetMap, © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright),
   available under the [Open Database License](https://opendatacommons.org/licenses/odbl/) (ODbL), in
   [Geofabrik](https://download.geofabrik.de/)'s extracts of each region (ODbL 1.0).
+- **Search file of a region:** read from the same extract with
+  [pyosmium](https://osmcode.org/pyosmium/). It holds OpenStreetMap data only (ODbL).
 - **Tiles of a region:** built with [Planetiler](https://github.com/onthegomap/planetiler) in the
   [OpenMapTiles](https://openmaptiles.org/) schema. The schema is © OpenMapTiles,
   [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/): a map drawn from these tiles credits
@@ -60,7 +65,8 @@ SHA-256 of the extract they were built from.
 
 You need Python 3.12 or newer, Linux on x86-64, and disk for Planetiler's inputs (about 0.9 GB)
 plus about ten times the region's extract (Sweden: a 1.1 GB extract, 6.9 GB of temporary files and
-a 1.7 GB pack). The tools,
+a 1.7 GB pack). The search file also needs [pyosmium](https://osmcode.org/pyosmium/) 4.4.0 and
+memory of about three times the extract. The tools,
 [Planetiler](https://github.com/onthegomap/planetiler) 0.11.2 (its launcher, which brings its own
 Java), [`versatiles`](https://github.com/versatiles-org/versatiles-rs) 5.17.1 and
 [`pmtiles`](https://github.com/protomaps/go-pmtiles) 1.31.2, are downloaded into `work/` and checked
@@ -79,21 +85,31 @@ against pinned SHA-256 sums. On another system, install these versions yourself 
    python3 scripts/fetch_inputs.py --out inputs
    ```
 
-3. Build the region's pack into `out/`:
+3. Install pyosmium, which reads the extract for the search file, into a virtual environment
+   (the pinned wheel is for Python 3.12; with another Python, `pip install --no-deps osmium==4.4.0`):
 
    ```sh
-   python3 scripts/build_packs.py --regions liechtenstein --inputs inputs --out out
+   python3 -m venv .venv
+   .venv/bin/pip install --no-deps --require-hashes -r requirements-search.txt
+   ```
+
+4. Build the region's pack and its search file into `out/`:
+
+   ```sh
+   .venv/bin/python scripts/build_packs.py --regions liechtenstein --inputs inputs --out out
    ```
 
    The command downloads the region's extract from Geofabrik, checks it against Geofabrik's MD5
-   sum, builds the tiles and deletes the extract. Liechtenstein takes a few seconds and makes
-   2.3 MB; Switzerland's extract is 553 MB and its pack 349 MB. It ends with one line per region:
+   sum, builds the tiles and the search file, and deletes the extract. Liechtenstein takes a few
+   seconds and makes 2.3 MB of map and 0.8 MB of search; Switzerland's extract is 553 MB, its pack
+   349 MB and its search file 137 MB. It ends with one line per region:
 
    ```text
-   1/1 liechtenstein: extract 3.5 MB (1 s), openmaptiles 2.3 MB (143 tiles, 8 s), 9 s
+   1/1 liechtenstein: extract 3.5 MB (1 s), openmaptiles 2.3 MB (143 tiles, 8 s), search 0.8 MB (3237 places, 12637 addresses, 1468 with details, 2 s), 11 s
    ```
 
-   `--builder versatiles` cuts the region from VersaTiles' planet files instead and needs no inputs.
+   `--no-search` builds only the map and needs no pyosmium. `--builder versatiles` cuts the region
+   from VersaTiles' planet files instead and needs no inputs; it makes no search file.
 
 To also get the world pack, the boundaries and a manifest for your packs, see
 [Build a whole manifest locally](docs/pipeline.md#build-a-whole-manifest-locally).
@@ -132,13 +148,13 @@ In the app, add the address of the mirror's `regions.json` to the region servers
 | Path | What |
 | --- | --- |
 | `scripts/` | The pipeline's commands; each prints its usage with `--help` |
-| `scripts/regionpacks/` | Their shared code: region list, cutting, manifest, GitHub releases |
+| `scripts/regionpacks/` | Their shared code: region list, cutting, the search file, manifest, GitHub releases |
 | `data/` | The copy of Geofabrik's index that builds read, and when it was fetched |
-| `tests/` | Unit tests: `python3 -m unittest discover -s tests` (needs `cryptography`); no network |
+| `tests/` | Unit tests: `python3 -m unittest discover -s tests` (needs `cryptography`, and pyosmium for the search file's); no network |
 | `.github/workflows/build.yml` | Builds a continent's packs into a pre-release, monthly and by hand |
 | `.github/workflows/rerun.yml` | Runs a build's failed jobs again when they only could not reach Geofabrik |
 | `.github/workflows/test.yml` | Runs the tests on every pull request |
-| `docs/` | [The manifest](docs/manifest.md), [the pipeline](docs/pipeline.md), [decisions](docs/decisions.md) |
+| `docs/` | [The manifest](docs/manifest.md), [the search file](docs/search.md), [the pipeline](docs/pipeline.md), [decisions](docs/decisions.md) |
 
 ## Licence
 
