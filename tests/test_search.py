@@ -397,7 +397,7 @@ class ExtractTest(unittest.TestCase):
                                                            "addresses", "details")}, {
             "name": "seldwyla.search.db", "kind": "search", "data": "2026-12-01T21:20:59Z",
             "source": {"schema": "pubky-maps-search@1", "tool": "pyosmium@4.4.0"},
-            "places": 25, "streets": 7, "addresses": 9, "details": 7})
+            "places": 25, "streets": 7, "addresses": 11, "details": 7})
         self.assertEqual(search.file_name("us/california"), "us-california.search.db")
 
     def test_named_places_with_their_kind_element_and_locality(self):
@@ -475,7 +475,9 @@ class ExtractTest(unittest.TestCase):
             ("Bahnhofstrasse", "12", 470_012_000, 80_012_000, 0, 0, "8999 Seldwyla"),
             ("Bahnhofstrasse", "12a", 470_011_100, 80_011_100, 0, 31, "8999 Seldwyla"),
             ("Hinterwil", "2", 470_051_000, 80_851_000, 0, 35, None),
+            ("Kirchgasse", "11.1", 470_029_000, 80_029_000, 0, 38, None),
             ("Kirchgasse", "3", 470_020_000, 80_020_000, 0, 0, None),
+            ("Kirchgasse", "4-6", 470_031_000, 80_031_000, 0, 39, None),
             ("Kirchgasse", "5", 470_025_000, 80_025_000, 1, 130, "8999 Seldwyla"),
             ("Kirchgasse", "7", 470_026_000, 80_026_000, 0, 33, "Seldwyla"),
             ("Kirchgasse", "9", 470_026_000, 80_026_000, 0, 33, "Seldwyla"),

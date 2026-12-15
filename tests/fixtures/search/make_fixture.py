@@ -123,6 +123,8 @@ def draw() -> None:
     node(47.0002, 8.0802, 34, addr__street="Bahnhofstrasse", addr__housenumber="12", addr__postcode="8998",
          addr__city="Unterwil")
     node(47.0051, 8.0851, 35, addr__place="Hinterwil", addr__housenumber="2")
+    node(47.0029, 8.0029, 38, addr__street="Kirchgasse", addr__housenumber="11.1")  # numbers people type as two words
+    node(47.0031, 8.0031, 39, addr__street="Kirchgasse", addr__housenumber="4-6")
     node(47.0027, 8.0027, 36, addr__housenumber="99")  # no street: cannot be looked up
     node(47.0028, 8.0028, 37, addr__street="Kirchgasse")  # no number
 
