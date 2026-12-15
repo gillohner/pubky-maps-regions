@@ -3,6 +3,8 @@ import re
 import unittest
 from pathlib import Path
 
+import support  # noqa: F401  (puts the scripts on the path)
+
 WORKFLOWS = sorted((Path(__file__).resolve().parent.parent / ".github" / "workflows").glob("*.yml"))
 BY_NAME = {path.stem: path.read_text() for path in WORKFLOWS}
 
@@ -97,6 +99,26 @@ class WorkflowRulesTest(unittest.TestCase):
         save = packs[packs.index("actions/cache/save"):]
         self.assertTrue(save.split("\n")[1].strip() == "if: always()", "saved also when the job failed")
         self.assertIn('--upload --tag "$TAG" --resume', packs)
+
+    def test_the_search_file_is_built_with_the_pinned_pyosmium(self):
+        build, test = BY_NAME["build"], BY_NAME["test"]
+        install = '"$RUNNER_TEMP/venv/bin/pip" install --quiet --no-deps --require-hashes -r requirements-search.txt'
+        jobs = dict(re.findall(r"(?m)^  (\w+):\n((?:    .*\n|\n)+)", build.split("\njobs:\n", 1)[1]))
+        for name in ("rehearsal", "packs"):
+            self.assertEqual(jobs[name].count(install), 1, name)
+            self.assertLess(jobs[name].index(install), jobs[name].index("scripts/build_packs.py"), name)
+        self.assertIn('"$RUNNER_TEMP/venv/bin/python" -I scripts/build_packs.py --regions liechtenstein', jobs["rehearsal"])
+        self.assertIn('python="$RUNNER_TEMP/venv/bin/python"', jobs["packs"])
+        self.assertIn('"$python" -I scripts/build_packs.py "${args[@]}"', jobs["packs"])
+        self.assertNotIn("--no-search", build, "every Planetiler build makes search files")
+        self.assertIn("liechtenstein.search.db", jobs["rehearsal"], "the rehearsal's manifest must name the search file")
+        self.assertIn("      - requirements-search.txt", build.split("\n  schedule:")[0])
+        self.assertIn(install, test)
+        self.assertIn("tests were skipped", test, "with pyosmium installed no test may be skipped")
+        pins = (Path(__file__).resolve().parent.parent / "requirements-search.txt").read_text()
+        self.assertRegex(pins, r"(?m)^osmium==4\.4\.0 \\\n    --hash=sha256:[0-9a-f]{64}$")
+        from regionpacks import search
+        self.assertIn(f"osmium=={search.PYOSMIUM} ", pins)
 
     def test_runners_are_pinned(self):
         for path in WORKFLOWS:

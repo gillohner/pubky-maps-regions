@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 import support
-from regionpacks import cut, geofabrik, github, manifest, planetiler, release, tools
+from regionpacks import cut, geofabrik, github, manifest, planetiler, release, search, tools
 
 REAL_SNAPSHOT, REAL_INFO = geofabrik.SNAPSHOT, geofabrik.SNAPSHOT_INFO
 list_regions = importlib.import_module("list_regions")
@@ -114,6 +114,8 @@ class ScriptsTest(unittest.TestCase):
         self.missing: set[str] = set()
         self.bad_md5: set[str] = set()
         self.extract_downloads: list[str] = []
+        self.no_search: set[str] = set()
+        self.searched: list[str] = []
 
         def download(url, to, sha256=None, **_):
             if url.startswith("https://example.org/"):  # an extract of the small index, or its MD5 sum
@@ -148,6 +150,7 @@ class ScriptsTest(unittest.TestCase):
             mock.patch.object(geofabrik, "SNAPSHOT", self.index_file),
             mock.patch.object(geofabrik, "SNAPSHOT_INFO", self.info_file),
             mock.patch.object(github, "GitHub", Hub),
+            mock.patch.object(search, "build", self.search),
             mock.patch.object(cut, "sleep"),
             mock.patch.object(planetiler, "sleep"),
         ):
@@ -156,6 +159,13 @@ class ScriptsTest(unittest.TestCase):
         os.environ.pop("GITHUB_STEP_SUMMARY", None)
         inputs_facts["natural-earth"] = {"version": "5.1.2", "files": len(pins), "sha256": planetiler._natural_earth_digest()}
         (self.inputs / "inputs.json").write_text(json.dumps(inputs_facts))
+
+    def search(self, extract, region_id, out_dir):
+        """In search.build's place: a real search file, without pyosmium; fails for the regions of self.no_search."""
+        if region_id in self.no_search:
+            raise cut.PackError(f"{region_id}.search.db holds no place")
+        self.searched.append(region_id)
+        return support.fake_search(extract, region_id, out_dir)
 
     def packs(self, *args, builder="planetiler"):
         """Runs build_packs.py; with the planetiler builder, with the test's inputs."""
@@ -415,18 +425,23 @@ class ScriptsTest(unittest.TestCase):
         tag = plan["tag"]
         self.assertEqual(list((self.root / "out").iterdir()), [], "each pack is deleted once it is uploaded")
         self.assertEqual(sorted(p.name for p in (self.root / "work").glob("*.osm.pbf")), [], "and each extract")
-        self.assertEqual(sorted(Hub.uploads), ["bayern.openmaptiles.pmtiles", "berlin.openmaptiles.pmtiles",
-                                               "liechtenstein.openmaptiles.pmtiles", "switzerland.openmaptiles.pmtiles"])
+        self.assertEqual(sorted(Hub.uploads), [
+            "bayern.openmaptiles.pmtiles", "bayern.search.db", "berlin.openmaptiles.pmtiles", "berlin.search.db",
+            "liechtenstein.openmaptiles.pmtiles", "liechtenstein.search.db",
+            "switzerland.openmaptiles.pmtiles", "switzerland.search.db"])
         self.assertEqual(sorted(self.extract_downloads), ["bayern", "berlin", "liechtenstein", "switzerland"])
+        self.assertEqual(sorted(self.searched), ["bayern", "berlin", "liechtenstein", "switzerland"])
         code, printed = self.finish("--upload")
         self.assertEqual(code, 0, printed)
         self.assertIn("matches its manifest and is ready to be signed", printed)
-        self.assertEqual(Hub.uploads[4:], ["world.osm-vector.pmtiles", "world.landcover-vector.pmtiles",
+        self.assertEqual(Hub.uploads[8:], ["world.osm-vector.pmtiles", "world.landcover-vector.pmtiles",
                                            "boundaries-europe.geojson.gz", "regions.unsigned.json"])
         published = Hub.releases[tag]
         self.assertTrue(published["prerelease"])
         self.assertEqual(published["name"], f"Region packs {tag}")
-        self.assertIn("4 regions, 7 files", published["body"])
+        self.assertIn("4 regions, 11 files", published["body"])
+        self.assertIn("- Search: each region's places, addresses and place details from the same extract "
+                      "(pubky-maps-search 1, built with pyosmium 4.4.0).\n", published["body"])
         self.assertEqual(release.builder_of(published), "planetiler")
 
         unsigned = self.root / "out" / "regions.unsigned.json"
@@ -444,6 +459,12 @@ class ScriptsTest(unittest.TestCase):
         data = b"osm data of switzerland"
         self.assertEqual(swiss["extract"], {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
         self.assertEqual(swiss["data"], "2026-12-12T21:21:21Z")
+        self.assertEqual(document["sources"]["search"], {"schema": "pubky-maps-search@1", "tool": "pyosmium@4.4.0"})
+        self.assertEqual(list(swiss["files"]), ["tiles", "search"])
+        self.assertTrue(swiss["files"]["search"]["url"].endswith(f"/{tag}/switzerland.search.db"))
+        stored = Hub.releases[tag]["assets"]["switzerland.search.db"]
+        self.assertEqual((swiss["files"]["search"]["size"], "sha256:" + swiss["files"]["search"]["sha256"]),
+                         (stored["size"], stored["digest"]))
 
         edges = json.loads(gzip.decompress((self.root / "out" / "boundaries-europe.geojson.gz").read_bytes()))
         self.assertEqual([f["id"] for f in edges["features"]], plan["regions"])
@@ -462,7 +483,8 @@ class ScriptsTest(unittest.TestCase):
         code, printed = self.packs("--regions", "berlin,bayern", "--index", self.root / "plan" / "index-v1.json",
                                    "--upload", "--tag", plan["tag"])
         self.assertEqual(code, 0, printed)
-        self.assertEqual(sorted(Hub.deleted), ["bayern.openmaptiles.pmtiles", "berlin.openmaptiles.pmtiles"])
+        self.assertEqual(sorted(Hub.deleted), ["bayern.openmaptiles.pmtiles", "bayern.search.db",
+                                               "berlin.openmaptiles.pmtiles", "berlin.search.db"])
         now = {name: asset["id"] for name, asset in Hub.releases[plan["tag"]]["assets"].items()}
         self.assertEqual(sorted(now), sorted(first))
         self.assertNotEqual(now["berlin.openmaptiles.pmtiles"], first["berlin.openmaptiles.pmtiles"])
@@ -517,7 +539,62 @@ class ScriptsTest(unittest.TestCase):
         code, printed = run(verify_manifest, self.root / "out" / "regions.unsigned.json", "--unsigned", "--files",
                             self.root / "out", "--all-files")
         self.assertEqual(code, 0, printed)
-        self.assertIn("4 files in", printed)
+        self.assertIn("5 files in", printed)
+        self.assertEqual(search.check(self.root / "out" / "liechtenstein.search.db", "liechtenstein")["places"], 1)
+
+    def test_a_region_whose_search_file_fails_is_not_uploaded_at_all(self):
+        self.plan("--jobs", "1")
+        tag = self.outputs()["tag"]
+        (self.root / "plan" / "inputs.json").write_bytes((self.inputs / "inputs.json").read_bytes())
+        run(open_release, "--tag", tag, "--target", "abc")
+        self.no_search = {"berlin"}
+        code, printed = self.packs("--regions", "bayern,berlin,liechtenstein", "--index",
+                                   self.root / "plan" / "index-v1.json", "--upload", "--tag", tag)
+        self.assertIn("1 of 3 regions failed: berlin", str(code))
+        self.assertIn("::error::berlin: berlin.search.db holds no place", printed)
+        self.assertNotIn("berlin.openmaptiles.pmtiles", Hub.uploads, "a region is its map and its search file")
+        self.assertEqual(len(Hub.uploads), 4)
+        self.assertEqual([p.name for p in (self.root / "out").iterdir()], ["packs.json"], "berlin's map is deleted")
+        self.assertEqual(sorted(p.name for p in (self.root / "work").glob("*.osm.pbf")), [])
+
+    def test_a_job_run_again_builds_a_region_whose_search_file_the_release_lacks(self):
+        self.plan("--jobs", "1")
+        tag = self.outputs()["tag"]
+        (self.root / "plan" / "inputs.json").write_bytes((self.inputs / "inputs.json").read_bytes())
+        run(open_release, "--tag", tag, "--target", "abc")
+        facts = self.root / "facts" / "packs-1.json"
+        args = ("--regions", "bayern,berlin", "--index", self.root / "plan" / "index-v1.json", "--facts", facts,
+                "--upload", "--tag", tag, "--resume")
+        self.assertEqual(self.packs(*args)[0], 0)
+        del Hub.releases[tag]["assets"]["berlin.search.db"]
+        self.searched = []
+        code, printed = self.packs(*args)
+        self.assertEqual(code, 0, printed)
+        self.assertEqual(self.searched, ["berlin"])
+        self.assertIn("1/2 bayern: kept from an earlier attempt", printed)
+
+    def test_the_log_names_what_each_file_holds(self):
+        self.build("--regions", "liechtenstein", upload=False)
+        code, printed = self.packs("--regions", "liechtenstein", "--index", self.root / "plan" / "index-v1.json")
+        self.assertEqual(code, 0, printed)
+        self.assertRegex(printed, r"1/1 liechtenstein: extract 0\.0 MB \(\d+ s\), openmaptiles 0\.0 MB \(7 tiles, \d+ s\), "
+                                  r"search 0\.\d MB \(1 places, 0 addresses, 0 with details, 0 s\), \d+ s")
+
+    def test_without_search_a_build_makes_only_the_map(self):
+        self.plan("--regions", "liechtenstein")
+        (self.root / "plan" / "inputs.json").write_bytes((self.inputs / "inputs.json").read_bytes())
+        code, printed = self.packs("--regions", "liechtenstein", "--index", self.root / "plan" / "index-v1.json",
+                                   "--no-search")
+        self.assertEqual(code, 0, printed)
+        self.assertEqual(self.searched, [])
+        self.assertEqual(sorted(p.name for p in (self.root / "out").iterdir()),
+                         ["liechtenstein.openmaptiles.pmtiles", "packs.json"])
+        code, printed = run(build_finish, "--plan", self.root / "plan", "--facts", self.root / "out" / "packs.json",
+                            "--out", self.root / "out", "--work", self.root / "work")
+        self.assertEqual(code, 0, printed)
+        document = json.loads((self.root / "out" / "regions.unsigned.json").read_text())
+        self.assertNotIn("search", document["sources"])
+        self.assertEqual(list(document["regions"][-1]["files"]), ["tiles"])
 
     def test_the_versatiles_builder_is_still_there_behind_its_flag(self):
         plan = self.build("--jobs", "2", builder="versatiles")
@@ -525,6 +602,7 @@ class ScriptsTest(unittest.TestCase):
         self.assertEqual(plan["builder"], "versatiles")
         self.assertEqual(len(Hub.uploads), 8)
         self.assertEqual(self.extract_downloads, [], "no extract is downloaded")
+        self.assertEqual(self.searched, [], "so there is no search file")
         code, printed = self.finish("--upload")
         self.assertEqual(code, 0, printed)
         document = json.loads((self.root / "out" / "regions.unsigned.json").read_text())

@@ -183,6 +183,10 @@ def describe(manifest: dict, builder: str) -> str:
         if cover:
             made += f"- Land cover: VersaTiles `landcover-vector` built {cover['release']} ({cover['schema']}), zoom 0 to 10.\n"
         credit = "Map data © OpenStreetMap contributors, Open Database License. "
+    found = manifest["sources"].get("search")
+    if found:
+        made += (f"- Search: each region's places, addresses and place details from the same extract "
+                 f"({found['schema'].replace('@', ' ')}, built with {found['tool'].replace('@', ' ')}).\n")
     return (
         "Region packs for Pubky Maps, built by this repository's `build` workflow.\n\n"
         f"- {numbers['regions']} regions, {numbers['files']} files, {numbers['bytes'] / 1e9:.2f} GB; "

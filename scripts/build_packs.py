@@ -4,13 +4,16 @@
 With the planetiler builder (the default), for each region: download its OpenStreetMap extract
 from Geofabrik and check it against Geofabrik's MD5 sum, build the tiles that touch its polygon
 with Planetiler (OpenMapTiles schema, zoom 0 to 14), check the pack (PMTiles 3, gzip, zooms, under
-2 GiB) and hash it. Planetiler's other inputs come from --inputs (fetch_inputs.py).
+2 GiB) and hash it. Planetiler's other inputs come from --inputs (fetch_inputs.py). Then the
+region's search file (its named places, addresses and place details; docs/search.md) is built from
+the same extract with pyosmium (requirements-search.txt), checked and hashed. --no-search leaves
+it out, for a local build without pyosmium.
 
 With the versatiles builder (the fallback), for each region and each tile set (the map, zoom 0 to
 14; land cover, zoom 0 to 10): read the polygon's bounding box out of VersaTiles' planet file, keep
 the tiles that touch the polygon, check and hash the file.
 
-Usage: build_packs.py --regions id,id --out <dir> [--builder planetiler|versatiles]
+Usage: build_packs.py --regions id,id --out <dir> [--builder planetiler|versatiles] [--no-search]
                       [--inputs <dir> [--plan <dir>]] [--index index-v1.json] [--work <dir>]
                       [--facts <file>] [--upload --tag <tag> [--test] [--resume] [--repo owner/name]]
 
@@ -44,7 +47,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from regionpacks import builders, cut, geofabrik, github, planetiler, release, tools  # noqa: E402
+from regionpacks import builders, cut, geofabrik, github, planetiler, release, search, tools  # noqa: E402
 
 # Regions in a row whose extract could not be downloaded before the rest are not tried.
 UNREACHABLE_AFTER = 2
@@ -70,7 +73,9 @@ def kept(facts_file: Path, builder: str, assets: list[dict]) -> tuple[dict, dict
     return regions, extracts
 
 
-def build_planetiler(region, tool: Path, inputs: Path, out: Path, work: Path) -> tuple[dict, dict]:
+def build_planetiler(region, tool: Path, inputs: Path, out: Path, work: Path,
+                     with_search: bool = True) -> tuple[dict, dict]:
+    """A region's tiles and, from the same extract, its search file."""
     if region.pbf_url is None:
         raise cut.PackError(f"Geofabrik's index names no extract of {region.id}")
     extract = work / f"{cut.file_stem(region.id)}.osm.pbf"
@@ -78,10 +83,22 @@ def build_planetiler(region, tool: Path, inputs: Path, out: Path, work: Path) ->
     try:
         fetched = planetiler.fetch_extract(region.pbf_url, extract)
         fetched.update(url=region.pbf_url, seconds=round(time.time() - started, 1))
-        pack = planetiler.build_region(tool, region.feature(), extract, inputs, out, work / "build")
+        packs = {planetiler.OPENMAPTILES.name: planetiler.build_region(tool, region.feature(), extract, inputs, out,
+                                                                       work / "build")}
+        if with_search:
+            packs[search.NAME] = search.build(extract, region.id, out)
     finally:
         extract.unlink(missing_ok=True)
-    return {planetiler.OPENMAPTILES.name: pack}, fetched
+    return packs, fetched
+
+
+def described(name: str, pack: dict) -> str:
+    """One file of a region for the log: its size, what it holds and how long it took."""
+    if pack["kind"] == search.KIND:
+        holds = f"{pack['places']} places, {pack['addresses']} addresses, {pack['details']} with details"
+    else:
+        holds = f"{pack['tiles']} tiles"
+    return f"{name} {pack['size'] / 1e6:.1f} MB ({holds}, {pack['seconds']:.0f} s)"
 
 
 def build_versatiles(region, versatiles: Path, pmtiles_tool: Path, out: Path, work: Path, planet: str) -> dict:
@@ -95,6 +112,7 @@ def main() -> None:
     parser.add_argument("--regions", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--builder", default=builders.DEFAULT, choices=sorted(builders.OUTPUTS))
+    parser.add_argument("--no-search", action="store_true", help="build no search files (they need pyosmium)")
     parser.add_argument("--inputs", help="Planetiler's inputs (fetch_inputs.py)")
     parser.add_argument("--plan", help="the plan's folder: its inputs.json is what --inputs must hold")
     parser.add_argument("--index")
@@ -166,7 +184,8 @@ def main() -> None:
         started = time.time()
         try:
             if args.builder == "planetiler":
-                packs, extracts[region.id] = build_planetiler(region, tool, inputs, out, work)
+                packs, extracts[region.id] = build_planetiler(region, tool, inputs, out, work,
+                                                              with_search=not args.no_search)
             else:
                 packs = build_versatiles(region, versatiles, pmtiles_tool, out, work, args.planet)
             unreachable = 0
@@ -186,12 +205,12 @@ def main() -> None:
             unreachable = 0
             failed.append(region.id)
             print(f"::error::{region.id}: {error}", flush=True)
-            for pack_file in out.glob(f"{cut.file_stem(region.id)}.*.pmtiles"):
-                pack_file.unlink()
+            for pattern in ("pmtiles", "db"):
+                for pack_file in out.glob(f"{cut.file_stem(region.id)}.*.{pattern}"):
+                    pack_file.unlink()
             continue
         facts[region.id] = packs
-        sizes = ", ".join(f"{name} {pack['size'] / 1e6:.1f} MB ({pack['tiles']} tiles, {pack['seconds']:.0f} s)"
-                          for name, pack in packs.items())
+        sizes = ", ".join(described(name, pack) for name, pack in packs.items())
         fetched = (f"extract {extracts[region.id]['size'] / 1e6:.1f} MB ({extracts[region.id]['seconds']:.0f} s), "
                    if region.id in extracts else "")
         print(f"{number}/{len(regions)} {region.id}: {fetched}{sizes}, {time.time() - started:.0f} s", flush=True)
