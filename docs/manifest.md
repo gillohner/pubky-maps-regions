@@ -81,7 +81,7 @@ line.
       "extract": {"size": 553340901, "sha256": "..."},
       "files": {
         "tiles": {"url": ".../switzerland.openmaptiles.pmtiles", "size": 348605906, "sha256": "..."},
-        "search": {"url": ".../switzerland.search.db", "size": 136925184, "sha256": "..."}
+        "search": {"url": ".../switzerland.search.db", "size": 136400896, "sha256": "..."}
       }
     }
   ]

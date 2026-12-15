@@ -102,10 +102,10 @@ against pinned SHA-256 sums. On another system, install these versions yourself 
    The command downloads the region's extract from Geofabrik, checks it against Geofabrik's MD5
    sum, builds the tiles and the search file, and deletes the extract. Liechtenstein takes a few
    seconds and makes 2.3 MB of map and 0.8 MB of search; Switzerland's extract is 553 MB, its pack
-   349 MB and its search file 137 MB. It ends with one line per region:
+   349 MB and its search file 136 MB. It ends with one line per region:
 
    ```text
-   1/1 liechtenstein: extract 3.5 MB (1 s), openmaptiles 2.3 MB (143 tiles, 8 s), search 0.8 MB (3237 places, 12637 addresses, 1468 with details, 2 s), 11 s
+   1/1 liechtenstein: extract 3.5 MB (1 s), openmaptiles 2.3 MB (143 tiles, 8 s), search 0.8 MB (3237 places, 12561 addresses, 1468 with details, 1 s), 10 s
    ```
 
    `--no-search` builds only the map and needs no pyosmium. `--builder versatiles` cuts the region
