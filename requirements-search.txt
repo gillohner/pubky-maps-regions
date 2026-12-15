@@ -1,0 +1,8 @@
+# What builds a region's search file (scripts/regionpacks/search.py): pyosmium, which reads the
+# region's OpenStreetMap extract. BSD-2-Clause; its wheel brings libosmium (Boost Software License).
+# Pinned with its hash for Python 3.12 on Linux x86-64, the workflows' runner:
+#   python3 -m venv .venv && .venv/bin/pip install --no-deps --require-hashes -r requirements-search.txt
+# --no-deps: pyosmium names `requests` for its replication tools, which the build never loads.
+# Anywhere else, `pip install --no-deps osmium==4.4.0` is enough.
+osmium==4.4.0 \
+    --hash=sha256:ecafde45fe14ee68ac6090745b797aecc907dc7daa2ea4d33ebd568b37aa9733

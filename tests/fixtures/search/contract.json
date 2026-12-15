@@ -1,0 +1,405 @@
+{
+ "comment": "Cases the region search file's builder (pubky-maps-regions, scripts/regionpacks/search.py) and the app (normalizeForMatch, Localities) must answer alike. The two repositories hold the same file.",
+ "normalize": [
+  [
+   "Zürich",
+   "zurich"
+  ],
+  [
+   "Bahnhofstraße",
+   "bahnhofstrasse"
+  ],
+  [
+   "STRAẞE",
+   "strasse"
+  ],
+  [
+   "Café-Bar 21 (Zürich)",
+   "cafe bar 21 zurich"
+  ],
+  [
+   "O'Neill's Pub",
+   "o neill s pub"
+  ],
+  [
+   "5th Ave.",
+   "5th ave"
+  ],
+  [
+   "Æble & Œuvre",
+   "aeble oeuvre"
+  ],
+  [
+   "Łódź Główna",
+   "lodz glowna"
+  ],
+  [
+   "Ångström Øst",
+   "angstrom ost"
+  ],
+  [
+   "İstanbul",
+   "i stanbul"
+  ],
+  [
+   "Zürich",
+   "zu rich"
+  ],
+  [
+   "  many   spaces\tand\nlines ",
+   "many spaces and lines"
+  ],
+  [
+   "",
+   ""
+  ],
+  [
+   "Dorfladen 🛒 Seldwyla",
+   "dorfladen seldwyla"
+  ],
+  [
+   "a𝒜b",
+   "a b"
+  ],
+  [
+   "東京駅",
+   "東京駅"
+  ],
+  [
+   "Αθήνα",
+   "αθήνα"
+  ],
+  [
+   "Москва́ река",
+   "москва река"
+  ],
+  [
+   "nº 5",
+   "nº 5"
+  ],
+  [
+   "1½ Zimmer",
+   "1 zimmer"
+  ],
+  [
+   "bus_stop",
+   "bus stop"
+  ],
+  [
+   "Saint-Étienne-du-Rouvray",
+   "saint etienne du rouvray"
+  ],
+  [
+   "Ďáblice Đakovo",
+   "dablice dakovo"
+  ],
+  [
+   "Ĝis Ğalata Ġgantija Ģimene",
+   "gis galata ggantija gimene"
+  ],
+  [
+   "ʼN ŉ",
+   "ʼn n"
+  ],
+  [
+   "Ţara Ťažký Ŧ Țară",
+   "tara tazky t tara"
+  ],
+  [
+   "Ýmir Ÿ Ŷ",
+   "ymir y y"
+  ],
+  [
+   "Źródło Żabka Žižkov",
+   "zrodlo zabka zizkov"
+  ],
+  [
+   "ıřŕŗ",
+   "irrr"
+  ],
+  [
+   "٣ شارع",
+   "٣ شارع"
+  ],
+  [
+   "Crème brûlée À LA CARTE",
+   "creme brulee a la carte"
+  ],
+  [
+   "ǅungla",
+   "ǆungla"
+  ],
+  [
+   "àáâãäåāăą çćĉċč ďđ èéêëēĕėęě ĝğġģ ìíîïĩīĭįı ñńņňŉ òóôõöøōŏő ŕŗř śŝşšș ţťŧț ùúûüũūŭůűų ýÿŷ źżž ß æ œ ł",
+   "aaaaaaaaa ccccc dd eeeeeeeee gggg iiiiiiiii nnnnn ooooooooo rrr sssss tttt uuuuuuuuuu yyy zzz ss ae oe l"
+  ],
+  [
+   "ÀÁÂÃÄÅĀĂĄ ÇĆĈĊČ ĎĐ ÈÉÊËĒĔĖĘĚ ĜĞĠĢ ÌÍÎÏĨĪĬĮI ÑŃŅŇʼN ÒÓÔÕÖØŌŎŐ ŔŖŘ ŚŜŞŠȘ ŢŤŦȚ ÙÚÛÜŨŪŬŮŰŲ ÝŸŶ ŹŻŽ SS Æ Œ Ł",
+   "aaaaaaaaa ccccc dd eeeeeeeee gggg iiiiiiiii nnnnʼn ooooooooo rrr sssss tttt uuuuuuuuuu yyy zzz ss ae oe l"
+  ]
+ ],
+ "localities": {
+  "labels": [
+   [
+    "Seldwyla",
+    "town",
+    47.0,
+    8.0
+   ],
+   [
+    "Oberdorf",
+    "suburb",
+    47.01,
+    8.005
+   ],
+   [
+    "Altstadt",
+    "quarter",
+    47.001,
+    8.001
+   ],
+   [
+    "Unterwil",
+    "village",
+    47.0,
+    8.08
+   ],
+   [
+    "Hinterwil",
+    "hamlet",
+    47.005,
+    8.085
+   ],
+   [
+    "Grossstadt",
+    "city",
+    47.2,
+    8.0
+   ],
+   [
+    "Seldwyla",
+    "suburb",
+    47.19,
+    8.0
+   ],
+   [
+    "Im Moos",
+    "locality",
+    47.06,
+    8.06
+   ],
+   [
+    "Mitte",
+    "borough",
+    47.2,
+    8.01
+   ],
+   [
+    "Kreis 1",
+    "neighbourhood",
+    47.2005,
+    8.0005
+   ],
+   [
+    "Grossstadt",
+    "quarter",
+    47.201,
+    8.0
+   ]
+  ],
+  "places": [
+   [
+    "amenity",
+    "cafe",
+    "Café",
+    47.0012,
+    8.0012,
+    "Altstadt, Seldwyla"
+   ],
+   [
+    "amenity",
+    "cafe",
+    "Café",
+    47.0001,
+    8.0801,
+    "Hinterwil, Unterwil"
+   ],
+   [
+    "highway",
+    "residential",
+    "Bahnhofstrasse",
+    47.0101,
+    8.0051,
+    "Oberdorf, Seldwyla"
+   ],
+   [
+    "natural",
+    "peak",
+    "Horn",
+    47.05,
+    8.03,
+    null
+   ],
+   [
+    "natural",
+    "peak",
+    "Fern",
+    46.5,
+    7.0,
+    null
+   ],
+   [
+    "place",
+    "town",
+    "Seldwyla",
+    47.0,
+    8.0,
+    null
+   ],
+   [
+    "place",
+    "suburb",
+    "Oberdorf",
+    47.01,
+    8.005,
+    "Seldwyla"
+   ],
+   [
+    "place",
+    "quarter",
+    "Altstadt",
+    47.001,
+    8.001,
+    "Seldwyla"
+   ],
+   [
+    "place",
+    "village",
+    "Unterwil",
+    47.0,
+    8.08,
+    null
+   ],
+   [
+    "place",
+    "hamlet",
+    "Hinterwil",
+    47.005,
+    8.085,
+    "Unterwil"
+   ],
+   [
+    "place",
+    "locality",
+    "Im Moos",
+    47.06,
+    8.06,
+    null
+   ],
+   [
+    "place",
+    "locality",
+    "Nahe",
+    47.0005,
+    8.0005,
+    "Altstadt, Seldwyla"
+   ],
+   [
+    "place",
+    "city",
+    "Grossstadt",
+    47.2,
+    8.0,
+    null
+   ],
+   [
+    "place",
+    "suburb",
+    "Seldwyla",
+    47.19,
+    8.0,
+    "Grossstadt"
+   ],
+   [
+    "shop",
+    "bakery",
+    "Beck",
+    47.2004,
+    8.0004,
+    "Kreis 1, Grossstadt"
+   ],
+   [
+    "shop",
+    "bakery",
+    "Beck",
+    47.19,
+    8.0001,
+    "Seldwyla, Grossstadt"
+   ],
+   [
+    "place",
+    "isolated_dwelling",
+    "Seldwyla",
+    47.0003,
+    8.0003,
+    "Altstadt"
+   ],
+   [
+    "place",
+    "quarter",
+    "Grossstadt",
+    47.201,
+    8.0,
+    null
+   ],
+   [
+    "amenity",
+    "pub",
+    "Pub",
+    47.03,
+    8.04,
+    "Seldwyla"
+   ],
+   [
+    "amenity",
+    "pub",
+    "Pub",
+    47.12,
+    8.0,
+    "Grossstadt"
+   ],
+   [
+    "amenity",
+    "pub",
+    "Pub",
+    47.0,
+    8.05,
+    "Seldwyla"
+   ],
+   [
+    "amenity",
+    "pub",
+    "Pub",
+    47.0,
+    8.0625,
+    "Unterwil"
+   ],
+   [
+    "amenity",
+    "pub",
+    "Pub",
+    47.3,
+    8.0,
+    "Grossstadt"
+   ],
+   [
+    "amenity",
+    "pub",
+    "Pub",
+    47.31,
+    8.0,
+    null
+   ]
+  ]
+ }
+}
