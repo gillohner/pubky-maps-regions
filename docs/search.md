@@ -15,7 +15,9 @@ This page describes format 1: what goes into the file, its tables, and the rules
 - Built from the region's OpenStreetMap extract, the same file the region's tiles are built from,
   with [pyosmium](https://osmcode.org/pyosmium/) 4.4.0. The map, the search and the details of a
   region therefore hold the same day's data and the same OpenStreetMap elements.
-- The same extract gives the same bytes: the file names no build time, only the time of its data.
+- The same extract gives the same bytes with the same versions of Python and SQLite: the file
+  names no build time, only the time of its data. (The file's header names the SQLite that wrote
+  it, and Python's Unicode tables say what a letter is.)
 - `PRAGMA application_id` is `0x504D5253` ("PMRS") and `PRAGMA user_version` is the format, `1`.
 - It uses nothing beyond plain tables, tables without a rowid and one index. It needs no full-text
   extension: the words of names are a table of their own (see [Words](#words)).
@@ -25,13 +27,14 @@ This page describes format 1: what goes into the file, its tables, and the rules
 | What | From OpenStreetMap |
 | --- | --- |
 | Places | Every node, way and multipolygon relation with a `name` and a tag that says what it is (see [Kinds](#kinds)) |
-| Streets and waterways | Every way with a `name` and `highway` (but no bus stop, platform, service area or road under construction), or `waterway` of `river`, `canal` or `stream`, merged as described in [Streets](#streets) |
+| Streets and waterways | Every way with a `name` and `highway` (except `bus_stop`, `platform`, `services`, `rest_area`, `construction`, `proposed`, `elevator`, `corridor`, `razed` and `abandoned`), or `waterway` of `river`, `canal` or `stream`, merged as described in [Streets](#streets) |
 | Addresses | Every element with `addr:housenumber` and `addr:street`, or `addr:place` where it has no street |
 | Details | For every element with a `name`: the tags of [Details](#details) it has |
 
-A way's place is at the middle of its nodes, a relation's at the middle of its largest outer ring.
-Text is kept as OpenStreetMap has it, without control characters and spaces around it, and cut at
-500 characters.
+A way's place is at the middle of its nodes, a relation's at the middle of the nodes of its outer
+ring with the most nodes. Text is kept as OpenStreetMap has it, without control characters, without
+the characters that turn the direction of text, and without spaces around it, and cut at 500
+characters (a kind's value at 80, a house number at 24).
 
 ### Kinds
 
@@ -105,7 +108,8 @@ A name is cut into words as the app's search compares text:
 
 A place is also found by the words of its other names (`alt_name`, `short_name`, `official_name`,
 `int_name`, `loc_name`, `name:en`), and a place with the `place` key by its name in every
-language (`name:de`, `name:fr`, ...). Words of one character from these names are left out.
+language (`name:de`, `name:fr`, ...). Words of one character from these names are left out, and
+so are the words beyond 500 characters, the last languages' first.
 
 The builder and the app must cut words alike, and find district and town alike.
 [`tests/fixtures/search/contract.json`](../tests/fixtures/search/contract.json) holds cases of both.
@@ -214,9 +218,9 @@ varint: 7 bits in each byte, the lowest first, with the high bit set on every by
 | Element | The element's id times 4, plus its type |
 | Area | The `id` of its postcode and town in `area`, or 0 for none |
 
-- An `addr:housenumber` with several numbers ("3;5") is one house for each.
-- Of several elements with one street and number within about 50 m, one is kept: an address
-  without a name before a named place, one with a postcode or town before one without.
+- An `addr:housenumber` with several numbers ("3;5") is one house for each, up to eight.
+- Of several elements with one street and number within about 55 m of each other, one is kept: an
+  address without a name before a named place, one with a postcode or town before one without.
 
 ### `details`
 
@@ -264,6 +268,8 @@ anywhere else, install it with `pip install --no-deps osmium==4.4.0`.
    python3 -m venv .venv
    .venv/bin/pip install --no-deps --require-hashes -r requirements-search.txt
    ```
+
+   The build refuses another version of pyosmium than the one the file's `tool` names.
 
 2. Build the file from an extract you downloaded, into `out/`:
 

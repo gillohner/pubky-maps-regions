@@ -8,7 +8,7 @@ it downloads (build_packs.py); this command is for a local build, and for the ap
 
 Needs pyosmium, pinned in requirements-search.txt:
 
-    python3 -m venv .venv && .venv/bin/pip install --require-hashes -r requirements-search.txt
+    python3 -m venv .venv && .venv/bin/pip install --no-deps --require-hashes -r requirements-search.txt
     .venv/bin/python scripts/build_search.py --extract liechtenstein-latest.osm.pbf --region liechtenstein --out out
 
 Usage: build_search.py --extract <file.osm.pbf> --region <id> --out <dir>

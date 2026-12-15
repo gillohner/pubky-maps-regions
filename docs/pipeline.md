@@ -71,8 +71,10 @@ The workflow [`build.yml`](../.github/workflows/build.yml) has three kinds of jo
       checked too: an SQLite database of the format's application id and version, not in
       write-ahead mode, for this region, with the time of its data, as many places, addresses and
       details as it says, at least one place, and under 2 GiB. A region whose search file fails is
-      not uploaded at all: a region is its map and its search file.
+      not uploaded at all: a region is its map and its search file. Any failure of the search
+      build (a damaged extract, a full disk) is that region's alone.
    3. Each file is hashed, uploaded and deleted, so a runner's disk holds one region at a time.
+      When a region's second file cannot be uploaded, its first is deleted from the release again.
       GitHub answers an upload with the size and SHA-256 it stored; both must match the local file.
 3. **finish** (`scripts/build_finish.py`)
    - Checks the release as `plan` did, then cuts the world pack (zoom 0 to 6) and writes the

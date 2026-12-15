@@ -31,6 +31,9 @@ each region of it whose files are in the release with the same size and SHA-256:
 builds only what it did not finish. In the workflow the facts file is kept in the run's cache from
 one attempt to the next.
 
+A region is all its files: when one of them cannot be built, none is uploaded, and when one cannot
+be uploaded, those uploaded before it are deleted from the release again.
+
 A region that fails does not stop the others, but the command then ends with an error. When the
 extracts of two regions in a row could not be downloaded at all (no answer from Geofabrik's server,
 not an error answer such as 404), the remaining regions are not tried: this runner does not reach
@@ -189,13 +192,24 @@ def main() -> None:
             else:
                 packs = build_versatiles(region, versatiles, pmtiles_tool, out, work, args.planet)
             unreachable = 0
-            for pack in packs.values():
-                if hub is not None:
+            uploaded: list[dict] = []
+            try:
+                for pack in packs.values():
+                    if hub is not None:
+                        try:
+                            uploaded.append(release.upload(hub, target, out / pack["name"], pack["sha256"],
+                                                           log=lambda line: None, replaces=replaces))
+                        finally:
+                            (out / pack["name"]).unlink()  # also after a failed upload: the disk is small
+            except github.GitHubError:
+                # A region is all its files: what of it was uploaded before the failure goes again.
+                for asset in uploaded:
                     try:
-                        release.upload(hub, target, out / pack["name"], pack["sha256"], log=lambda line: None,
-                                       replaces=replaces)
-                    finally:
-                        (out / pack["name"]).unlink()  # also after a failed upload: the disk is small
+                        hub.delete_asset(asset["id"])
+                    except github.GitHubError as error:
+                        print(f"::warning::{region.id}: {asset['name']} stays in the release without the "
+                              f"region's other files: {error}", flush=True)
+                raise
         except planetiler.ExtractUnreachable as error:
             unreachable += 1
             failed.append(region.id)

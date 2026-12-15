@@ -44,11 +44,15 @@ class WordsTest(unittest.TestCase):
         self.assertEqual(search.numbers_of(None), [])
         self.assertEqual(len(search.numbers_of(",".join(map(str, range(40))))), 8)
         self.assertEqual(len(search.numbers_of("1" * 200)[0]), search.MAX_NUMBER)
+        self.assertEqual(search.numbers_of("1\x022;3\x01;\x07"), ["12", "3"])
 
     def test_values_are_cleaned(self):
         self.assertEqual(search.clean("  Mo-Su\t16:00-24:00\n"), "Mo-Su 16:00-24:00")
         self.assertIsNone(search.clean(" \x00 "))
         self.assertIsNone(search.clean(None))
+        self.assertEqual(search.clean("\u202eevil\u202c caf\u200be\ufeff"), "evil caf e")
+        self.assertEqual(search.clean("\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"),
+                         "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645", "a joiner inside a word stays")
         self.assertEqual(len(search.clean("x" * 5000)), search.MAX_TEXT)
 
     def test_other_names_give_only_words_the_name_lacks(self):
@@ -57,6 +61,17 @@ class WordsTest(unittest.TestCase):
         self.assertEqual(search.other_words(tags, "Genève", every_language=True), "geneva genf ville")
         self.assertEqual(search.other_words(tags, "Genève", every_language=False), "geneva ville")
         self.assertIsNone(search.other_words({"name": "Krone", "name:en": "Krone"}, "Krone", every_language=True))
+
+    def test_other_names_beyond_the_limit_lose_whole_words_the_last_languages_first(self):
+        tags = {"name": "Stadt", "name:en": "City of Zz"}
+        tags.update({f"name:{a}{b}": f"{a}{b}stadt" * 4 for a in "abcdefgh" for b in "abcdefgh"})
+        words = search.other_words(tags, "Stadt", every_language=True).split()
+        self.assertLessEqual(len(" ".join(words)), search.MAX_TEXT)
+        self.assertEqual(words, sorted(words))
+        self.assertTrue({"city", "of", "zz"} <= set(words), "the names people use come before the languages")
+        self.assertIn("aastadt" * 4, words)
+        self.assertNotIn("hhstadt" * 4, words)
+        self.assertTrue(all(len(word) in (2, 4, 28) for word in words), "no word is cut in two")
 
 
 class LocalitiesTest(unittest.TestCase):
@@ -246,9 +261,21 @@ class FileTest(unittest.TestCase):
         other.write_bytes(b"")
         with self.assertRaises(cut.PackError):
             search.check(other)
-        with mock.patch.object(search, "check_size", side_effect=cut.PackError("2.00 GiB")):
-            with self.assertRaises(cut.PackError):
+        with mock.patch.object(search, "MAX_FILE_BYTES", self.path.stat().st_size):
+            with self.assertRaises(cut.PackError) as raised:
                 search.check(self.path)
+        self.assertIn("a release file must be under", str(raised.exception))
+        with mock.patch.object(search, "MAX_FILE_BYTES", self.path.stat().st_size + 1):
+            self.assertEqual(search.check(self.path)["places"], 3)
+
+    def test_a_file_in_a_folder_with_an_odd_name_is_checked_all_the_same(self):
+        for name in ("run#2", "what?", "100%41 done"):
+            folder = self.path.parent / name
+            folder.mkdir()
+            copy = folder / "seldwyla.search.db"
+            copy.write_bytes(self.path.read_bytes())
+            self.assertEqual(search.check(copy, "seldwyla")["places"], 3, name)
+            self.assertEqual(sorted(p.name for p in folder.iterdir()), ["seldwyla.search.db"], name)
 
     def test_a_region_without_a_place_gets_no_file(self):
         empty = dict(canned(), places=[], addresses=[], details=[])
@@ -264,6 +291,29 @@ class FileTest(unittest.TestCase):
         search.write(self.path, "seldwyla", read)
         self.assertEqual([(number, osm_type, osm_id, area) for _, number, _, _, osm_type, osm_id, area in houses(self.path)],
                          [("10", 0, 30, None), ("12", 1, 400, "8999 Seldwyla")])
+
+    def test_two_elements_of_one_address_are_one_house_wherever_the_grid_puts_them(self):
+        read = canned()
+        # A building and its entrance 1 cm apart, either side of a multiple of 5,000 units; then the
+        # same number 80 m further north, another house of that street and number.
+        read["addresses"] = [("Kirchgasse", "5", 470_024_999, 80_025_000, 1, 130, None, 0),
+                             ("Kirchgasse", "5", 470_025_000, 80_025_000, 0, 32, None, 0),
+                             ("Kirchgasse", "5", 470_025_000, 80_029_999, 0, 33, None, 0),
+                             ("Kirchgasse", "5", 470_032_200, 80_025_000, 0, 34, None, 0),
+                             ("Kirchgasse", "6", 470_025_000, 80_025_000, 0, 35, None, 0),
+                             ("Am Bach", "5", 470_025_000, 80_025_000, 0, 36, None, 0)]
+        search.write(self.path, "seldwyla", read)
+        self.assertEqual([(street, number, osm_id) for street, number, _, _, _, osm_id, _ in houses(self.path)],
+                         [("Am Bach", "5", 36), ("Kirchgasse", "5", 32), ("Kirchgasse", "5", 34), ("Kirchgasse", "6", 35)])
+
+    def test_east_and_west_count_as_far_as_they_are_at_the_houses_latitude(self):
+        # 6,000 units of longitude are 46 m at 47 degrees north (one house) and 67 m at the equator (two).
+        for lat, expected in ((470_000_000, 1), (0, 2)):
+            read = canned()
+            read["addresses"] = [("Kirchgasse", "5", lat, 80_000_000, 0, 1, None, 0),
+                                 ("Kirchgasse", "5", lat, 80_006_000, 0, 2, None, 0)]
+            search.write(self.path, "seldwyla", read)
+            self.assertEqual(len(houses(self.path)), expected, lat)
 
     def test_a_streets_houses_are_packed_by_the_part_of_the_map_they_are_in(self):
         read = canned()
@@ -324,8 +374,13 @@ class ExtractTest(unittest.TestCase):
             return dict(read, lines=lines, places=sorted(read["places"], key=lambda p: (p["osm_type"], p["osm_id"])),
                         addresses=sorted(read["addresses"]), details=sorted(read["details"]))
 
-        self.assertEqual(plain(search.read_extract(again)), plain(search.read_extract(EXTRACT)),
-                         "run tests/fixtures/search/make_fixture.py and commit seldwyla.osm.pbf")
+        made, committed = search.read_extract(again), search.read_extract(EXTRACT)
+        try:
+            self.assertEqual(plain(made), plain(committed),
+                             "run tests/fixtures/search/make_fixture.py and commit seldwyla.osm.pbf")
+        finally:
+            made["addresses"].close()
+            committed["addresses"].close()
         self.assertLess(EXTRACT.stat().st_size, 20_000)
 
     def test_the_facts_name_the_file_and_its_data(self):
@@ -498,6 +553,31 @@ class ExtractTest(unittest.TestCase):
         self.assertEqual(again["sha256"], self.facts["sha256"])
         self.assertLess(self.facts["size"], 200_000)
 
+    def test_a_kinds_value_and_a_house_number_are_cleaned(self):
+        import osmium
+
+        odd = Path(self.folder.name) / "odd.osm.pbf"
+        header = osmium.io.Header()
+        header.set("osmosis_replication_timestamp", "2026-12-01T21:20:59Z")
+        writer = osmium.SimpleWriter(str(odd), header=header)
+        node = osmium.osm.mutable.Node
+        writer.add_node(node(id=1, location=(8.0, 47.0), tags={"name": "Odd", "amenity": "ca\x02fe\n\x07"}))
+        writer.add_node(node(id=2, location=(8.0, 47.001), tags={"name": "Nothing", "amenity": "\x02\x07"}))
+        writer.add_node(node(id=3, location=(8.0, 47.002), tags={"addr:street": "Am Bach", "addr:housenumber": "1\x022;3\x01"}))
+        writer.close()
+        search.build(odd, "odd", Path(self.folder.name) / "odd")
+        path = Path(self.folder.name) / "odd" / "odd.search.db"
+        self.assertEqual(rows(path, "SELECT tag_key, tag_value FROM kind"), [("amenity", "ca fe")])
+        self.assertEqual(rows(path, "SELECT name FROM place"), [("Odd",)])
+        self.assertEqual([house[1] for house in houses(path)], ["12", "3"])
+
+    def test_an_extract_that_is_cut_short_fails_as_a_pack_does(self):
+        cut_short = Path(self.folder.name) / "short.osm.pbf"
+        cut_short.write_bytes(EXTRACT.read_bytes()[:-200])
+        with self.assertRaises(cut.PackError):
+            search.build(cut_short, "short", Path(self.folder.name) / "short")
+        self.assertFalse((Path(self.folder.name) / "short" / "short.search.db").exists())
+
     def test_an_extract_without_a_data_time_is_refused(self):
         import osmium
 
@@ -518,8 +598,42 @@ class WithoutPyosmiumTest(unittest.TestCase):
                 search.read_extract(EXTRACT)
         self.assertIn("requirements-search.txt", str(raised.exception))
 
-    def test_the_tests_helpers_are_there(self):
-        self.assertTrue(callable(support.fake_search))
+    def test_another_pyosmium_than_the_pinned_one_is_refused(self):
+        import types
+
+        other = types.ModuleType("osmium.version")
+        other.pyosmium_release = "4.3.0"
+        with mock.patch.dict(sys.modules, {"osmium": types.ModuleType("osmium"), "osmium.version": other}):
+            with self.assertRaises(cut.PackError) as raised:
+                search.read_extract(EXTRACT)
+        self.assertIn("built with pyosmium 4.4.0, and this is pyosmium 4.3.0", str(raised.exception))
+
+    def test_any_failure_of_a_build_is_a_failed_pack_and_leaves_no_file(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as folder:
+            for error in (RuntimeError("PBF error: unexpected EOF"), sqlite3.OperationalError("database or disk is full"),
+                          UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")):
+                def failing(path, region_id, read, error=error):
+                    Path(path).write_bytes(b"half")
+                    raise error
+
+                with mock.patch.object(search, "read_extract", return_value={"addresses": search.Spool(8)}), \
+                        mock.patch.object(search, "write", failing):
+                    with self.assertRaises(cut.PackError) as raised:
+                        search.build(EXTRACT, "seldwyla", Path(folder))
+                self.assertIn(f"seldwyla.search.db could not be built: {type(error).__name__}", str(raised.exception))
+                self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_a_failed_check_is_passed_on_as_it_is(self):
+        with tempfile.TemporaryDirectory() as folder:
+            empty = dict(canned(), places=[], addresses=[], details=[])
+            empty["addresses"] = search.Spool(8)
+            with mock.patch.object(search, "read_extract", return_value=empty):
+                with self.assertRaises(cut.PackError) as raised:
+                    search.build(EXTRACT, "seldwyla", Path(folder))
+            self.assertEqual(str(raised.exception), "seldwyla.search.db holds no place")
+            self.assertEqual(list(Path(folder).iterdir()), [])
 
 
 if __name__ == "__main__":

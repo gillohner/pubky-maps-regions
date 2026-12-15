@@ -9,8 +9,8 @@ What goes in:
 - **Places:** every named element with a tag that says what it is (`amenity`, `shop`, `place`,
   `tourism`, ...; `kind_of`), at its node, at the middle of its way or of its multipolygon's
   largest outer ring.
-- **Streets and waterways:** the named ways of one name are one place per district and town they
-  pass through, at a point on one of them (`merge_lines`).
+- **Streets and waterways:** the named ways of one name are one place per city, town or village
+  they pass through, at a point on one of them (`merge_lines`).
 - **Addresses:** every element with `addr:housenumber` and `addr:street` (or `addr:place`), by
   street name, packed per street and part of the map (`pack_houses`).
 - **Details:** for every named element, the tags a place page shows (`DETAIL_KEYS`).
@@ -39,7 +39,7 @@ FORMAT = 1
 SCHEMA = f"pubky-maps-search@{FORMAT}"
 # "PMRS": says the file is a Pubky Maps region search file, in SQLite's application_id.
 APPLICATION_ID = 0x504D5253
-# The pinned pyosmium (requirements-search.txt); a build with another version is refused.
+# The pinned pyosmium (requirements-search.txt); `read_extract` refuses another version.
 PYOSMIUM = "4.4.0"
 NAME = "search"
 KIND = "search"
@@ -69,6 +69,10 @@ ADDRESS_STREET = 8_388_608
 # A value longer than this is cut: no name, number or detail is that long, and a file must not grow by one bad tag.
 MAX_TEXT = 500
 MAX_NUMBER = 24
+# The value of a kind's tag (`cafe`) is cut here.
+MAX_VALUE = 80
+# An `addr:housenumber` gives at most this many houses.
+MAX_NUMBERS = 8
 
 
 # Words
@@ -264,11 +268,26 @@ def kind_of(tags: dict[str, str]) -> tuple[str, str] | None:
     return None
 
 
+# Characters that turn the direction of the text after them, and the byte order mark: never part of a name.
+_DIRECTION = frozenset("\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\ufeff")
+
+
+def _plain(char: str) -> str:
+    if char in _DIRECTION:
+        return ""
+    # A control character or the space without a width separates what is beside it, as a space does.
+    return " " if unicodedata.category(char) == "Cc" or char == "\u200b" else char
+
+
 def clean(value: str | None, limit: int = MAX_TEXT) -> str | None:
-    """A tag's value without control characters and spaces around it; None when nothing is left."""
+    """A tag's value without control characters and spaces around it; None when nothing is left.
+
+    The characters that set the direction of text are left out too: they would reorder the text
+    beside them on a screen. Joiners inside words stay.
+    """
     if value is None:
         return None
-    text = " ".join("".join(" " if unicodedata.category(c) == "Cc" else c for c in value).split())
+    text = " ".join("".join(map(_plain, value)).split())
     return text[:limit].rstrip() or None
 
 
@@ -287,24 +306,33 @@ def numbers_of(value: str | None) -> list[str]:
         return []
     numbers = []
     for part in value.replace(";", ",").split(","):
-        number = "".join(part.lower().split())[:MAX_NUMBER]
+        number = "".join((clean(part) or "").lower().split())[:MAX_NUMBER]
         if number and number not in numbers:
             numbers.append(number)
-    return numbers[:8]
+    return numbers[:MAX_NUMBERS]
 
 
 def other_words(tags: dict[str, str], name: str, every_language: bool) -> str | None:
     """The words of an element's other names that its name does not have, as one text."""
     own = set(words_of(name))
+    languages = sorted(key for key in tags if key.startswith("name:") and 2 <= len(key) - 5 <= 3) if every_language else []
     found: dict[str, None] = {}
-    for key, value in tags.items():
-        if key in OTHER_NAMES or (every_language and key.startswith("name:") and 2 <= len(key) - 5 <= 3):
-            for part in value.split(";"):
-                for word in words_of(part[:MAX_TEXT]):
-                    # One character alone is what the app's folding leaves of scripts it cannot split into words.
-                    if word not in own and len(word) > 1:
-                        found[word] = None
-    return " ".join(sorted(found))[:MAX_TEXT].rstrip() or None
+    # The names people use first, then the languages in their order: when a place has more words
+    # than fit, the last languages' are the ones left out, and no word is cut in two.
+    for key in [*OTHER_NAMES, *languages]:
+        for part in tags.get(key, "").split(";"):
+            for word in words_of(part[:MAX_TEXT]):
+                # One character alone is what the app's folding leaves of scripts it cannot split into words.
+                if word not in own and len(word) > 1:
+                    found[word] = None
+    kept: list[str] = []
+    length = 0
+    for word in found:
+        if length + len(word) + (1 if kept else 0) > MAX_TEXT:
+            break
+        length += len(word) + (1 if kept else 0)
+        kept.append(word)
+    return " ".join(sorted(kept)) or None
 
 
 def cell_of(lat: int, lon: int) -> int:
@@ -519,9 +547,12 @@ def read_extract(pbf: Path) -> dict:
     """
     try:
         import osmium
+        from osmium.version import pyosmium_release
     except ImportError as error:
-        raise PackError(f"the search file needs pyosmium {PYOSMIUM} (pip install -r requirements-search.txt): {error}") \
-            from error
+        raise PackError(f"the search file needs pyosmium {PYOSMIUM} "
+                        f"(pip install --no-deps --require-hashes -r requirements-search.txt): {error}") from error
+    if pyosmium_release != PYOSMIUM:
+        raise PackError(f"the search file is built with pyosmium {PYOSMIUM}, and this is pyosmium {pyosmium_release}")
     reader = osmium.io.Reader(str(pbf))
     try:
         data = reader.header().get("osmosis_replication_timestamp")
@@ -549,13 +580,17 @@ def read_extract(pbf: Path) -> dict:
             if kind is not None and kind[0] == "place" and osm_type == RELATION and "boundary" in tags:
                 # A town's boundary, tagged as the town: its label node is the place.
                 kind = kind_of({key: value for key, value in tags.items() if key != "place"})
+            # A value is a word like `cafe`; one that is only control characters says nothing.
+            value = clean((line or kind or ("", ""))[1], MAX_VALUE)
+            if value is None:
+                line = kind = None
             if line is not None:
-                lines.append(_Line(line[0], line[1], name, osm_id, way_points))
+                lines.append(_Line(line[0], value, name, osm_id, way_points))
             elif kind is not None:
                 located = point()
                 places.append({
                     "name": name, "alt": other_words(tags, name, every_language=kind[0] == "place"),
-                    "osm_type": osm_type, "osm_id": osm_id, "key": kind[0], "value": kind[1][:MAX_TEXT],
+                    "osm_type": osm_type, "osm_id": osm_id, "key": kind[0], "value": value,
                     "lat": located[0], "lon": located[1], "line": 0, "address": _address(tags),
                 })
         numbers = numbers_of(tags.get("addr:housenumber"))
@@ -567,11 +602,11 @@ def read_extract(pbf: Path) -> dict:
                 addresses.append((street, number, located[0], located[1], osm_type, osm_id, area,
                                   0 if name is None else 1))
 
-    processor = (osmium.FileProcessor(str(pbf))
-                 .with_locations()
-                 .with_areas(osmium.filter.KeyFilter("name", "addr:housenumber"))
-                 .with_filter(osmium.filter.KeyFilter("name", "addr:housenumber")))
     try:
+        processor = (osmium.FileProcessor(str(pbf))
+                     .with_locations()
+                     .with_areas(osmium.filter.KeyFilter("name", "addr:housenumber"))
+                     .with_filter(osmium.filter.KeyFilter("name", "addr:housenumber")))
         for item in processor:
             if item.is_node():
                 counts["nodes"] += 1
@@ -637,7 +672,19 @@ CREATE INDEX place_kind ON place (kind, id);
 """
 
 # Addresses of one street and number nearer than this are one (a building and the entrance node in it).
-_SAME_ADDRESS = 5_000  # 1e-7 degrees: about 50 m
+_SAME_ADDRESS = 5_000  # 1e-7 degrees of latitude: about 55 m
+
+
+def _near(lat: int, lon: int, kept: dict[int, list[tuple[int, int]]]) -> bool:
+    """Whether a point of `kept` (points by their band of latitude) lies within _SAME_ADDRESS of the point."""
+    band = lat // _SAME_ADDRESS
+    narrow = math.cos(lat / 1e7 * math.pi / 180)
+    for other in (band - 1, band, band + 1):
+        for other_lat, other_lon in kept.get(other, ()):
+            north, east = lat - other_lat, (lon - other_lon) * narrow
+            if north * north + east * east <= _SAME_ADDRESS * _SAME_ADDRESS:
+                return True
+    return False
 
 
 def _ids(values) -> dict:
@@ -684,12 +731,13 @@ def write(path: Path, region_id: str, read: dict) -> dict:
 def _houses(db: sqlite3.Connection, street_ids: dict[str, int], area_ids: dict[str, int], counted: list[int]):
     """The rows of `address`, in their order, from the staged addresses; counts the houses into counted[0].
 
-    One house per street, number and spot. A plain address comes before an element with a name (a
-    shop in the building), and one that names its postcode and town before one that does not.
+    One house per street and number within about 55 m. A plain address comes before an element
+    with a name (a shop in the building), and one that names its postcode and town before one that
+    does not.
     """
     cells: dict[int, list[tuple]] = {}
     current = None
-    spots: set[tuple[int, int]] = set()
+    kept: dict[int, list[tuple[int, int]]] = {}
     number_before = None
 
     def flush():
@@ -705,13 +753,13 @@ def _houses(db: sqlite3.Connection, street_ids: dict[str, int], area_ids: dict[s
         if street != current:
             yield from flush()
             current, number_before = street, None
+            kept.clear()
         if number != number_before:
             number_before = number
-            spots.clear()
-        spot = (lat // _SAME_ADDRESS, lon // _SAME_ADDRESS)
-        if spot in spots:
+            kept.clear()
+        if _near(lat, lon, kept):
             continue
-        spots.add(spot)
+        kept.setdefault(lat // _SAME_ADDRESS, []).append((lat, lon))
         cells.setdefault(address_cell_of(lat, lon), []).append(
             (number, lat, lon, osm_type, osm_id, area_ids[area] if area is not None else 0))
     yield from flush()
@@ -811,9 +859,9 @@ def check(path: Path, region_id: str | None = None) -> dict:
     Raises PackError when it is not a search file of this format, is empty, or is 2 GiB or more.
     """
     path = Path(path)
-    size = check_size(path)
+    size = check_size(path, MAX_FILE_BYTES)
     try:
-        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
         try:
             if db.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID:
                 raise PackError(f"{path.name} is not a search file: its application id is another")
@@ -870,6 +918,14 @@ def build(pbf: Path, region_id: str, out_dir: Path) -> dict:
             read["addresses"].close()
         del read
         facts = check(path, region_id)
+    except PackError:
+        path.unlink(missing_ok=True)
+        raise
+    except (sqlite3.Error, RuntimeError, ValueError) as error:
+        # What pyosmium says of a damaged extract, a text that is no UTF-8, a full disk while writing:
+        # this region's failure, as a pack that fails its check is.
+        path.unlink(missing_ok=True)
+        raise PackError(f"{path.name} could not be built: {type(error).__name__}: {error}") from error
     except BaseException:
         path.unlink(missing_ok=True)
         raise

@@ -16,6 +16,7 @@ import support
 from regionpacks import cut, geofabrik, github, manifest, planetiler, release, search, tools
 
 REAL_SNAPSHOT, REAL_INFO = geofabrik.SNAPSHOT, geofabrik.SNAPSHOT_INFO
+REAL_SEARCH_BUILD = search.build
 list_regions = importlib.import_module("list_regions")
 update_index = importlib.import_module("update_index")
 plan_build = importlib.import_module("plan_build")
@@ -555,6 +556,47 @@ class ScriptsTest(unittest.TestCase):
         self.assertNotIn("berlin.openmaptiles.pmtiles", Hub.uploads, "a region is its map and its search file")
         self.assertEqual(len(Hub.uploads), 4)
         self.assertEqual([p.name for p in (self.root / "out").iterdir()], ["packs.json"], "berlin's map is deleted")
+        self.assertEqual(sorted(p.name for p in (self.root / "work").glob("*.osm.pbf")), [])
+
+    def test_a_region_whose_second_file_cannot_be_uploaded_leaves_nothing_in_the_release(self):
+        self.plan("--jobs", "1")
+        tag = self.outputs()["tag"]
+        (self.root / "plan" / "inputs.json").write_bytes((self.inputs / "inputs.json").read_bytes())
+        run(open_release, "--tag", tag, "--target", "abc")
+        Hub.fail_uploads_of = {"berlin.search.db"}
+        code, printed = self.packs("--regions", "bayern,berlin,liechtenstein", "--index",
+                                   self.root / "plan" / "index-v1.json", "--upload", "--tag", tag)
+        self.assertIn("1 of 3 regions failed: berlin", str(code))
+        self.assertEqual(sorted(Hub.releases[tag]["assets"]), [
+            "bayern.openmaptiles.pmtiles", "bayern.search.db", "liechtenstein.openmaptiles.pmtiles",
+            "liechtenstein.search.db"], "berlin's map, uploaded before the failure, is deleted again")
+        self.assertEqual(Hub.deleted, ["berlin.openmaptiles.pmtiles"])
+        self.assertEqual([p.name for p in (self.root / "out").iterdir()], ["packs.json"])
+        self.assertEqual(sorted(json.loads((self.root / "out" / "packs.json").read_text())["regions"]),
+                         ["bayern", "liechtenstein"])
+
+    def test_a_search_build_that_breaks_in_any_way_fails_only_its_region(self):
+        self.plan("--jobs", "1")
+        (self.root / "plan" / "inputs.json").write_bytes((self.inputs / "inputs.json").read_bytes())
+        def read(extract):
+            if "berlin" in Path(extract).name:
+                raise RuntimeError("PBF error: unexpected EOF")
+            return {"data": "2026-12-12T21:21:21Z", "places": [dict(name="Town", alt=None, osm_type=0, osm_id=1, key="place",
+                                                                   value="town", lat=470_000_000, lon=80_000_000, line=0,
+                                                                   address=None)],
+                    "lines": [], "addresses": search.Spool(8), "details": []}
+
+        # The real build, over a stand-in for the reading of the extract.
+        for patch in (mock.patch.object(search, "build", REAL_SEARCH_BUILD), mock.patch.object(search, "read_extract", read)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        code, printed = self.packs("--regions", "bayern,berlin,liechtenstein", "--index",
+                                   self.root / "plan" / "index-v1.json")
+        self.assertIn("1 of 3 regions failed: berlin", str(code))
+        self.assertIn("::error::berlin: berlin.search.db could not be built: RuntimeError: PBF error: unexpected EOF", printed)
+        self.assertEqual(sorted(p.name for p in (self.root / "out").iterdir()), [
+            "bayern.openmaptiles.pmtiles", "bayern.search.db", "liechtenstein.openmaptiles.pmtiles",
+            "liechtenstein.search.db", "packs.json"], "berlin's map is deleted, and liechtenstein was still built")
         self.assertEqual(sorted(p.name for p in (self.root / "work").glob("*.osm.pbf")), [])
 
     def test_a_job_run_again_builds_a_region_whose_search_file_the_release_lacks(self):
