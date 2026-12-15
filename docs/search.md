@@ -215,7 +215,7 @@ varint: 7 bits in each byte, the lowest first, with the high bit set on every by
 | House number | UTF-8: `addr:housenumber` in lower case without spaces ("12 A" is `12a`) |
 | Latitude | The distance north of the cell's south edge, in 1e-7 degrees (0 to 999,999) |
 | Longitude | The distance east of the cell's west edge |
-| Element | The element's id times 4, plus its type |
+| Element | The element's id times 4, plus its type; 0 for a house that only a named place gives (the element is that place, listed under its name) |
 | Area | The `id` of its postcode and town in `area`, or 0 for none |
 
 - An `addr:housenumber` with several numbers ("3;5") is one house for each, up to eight.

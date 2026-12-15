@@ -358,10 +358,11 @@ def pack_houses(houses: list[tuple[str, int, int, int, int, int]]) -> bytes:
     """The houses of one street in one cell of the address grid, as the file keeps them.
 
     houses: (number, latitude, longitude, element type, element id, area id or 0), in the order
-    they are kept. Each becomes: the number's length in bytes and its UTF-8 bytes; the latitude
-    and the longitude, each as its distance from the cell's south-west corner in 1e-7 degrees; the
-    element id times 4 plus its type; the area's id, 0 for none. Every number is a varint: 7 bits
-    a byte, the lowest first, the high bit set on every byte but the last.
+    they are kept; element id 0 for a house without an element of its own. Each becomes: the
+    number's length in bytes and its UTF-8 bytes; the latitude and the longitude, each as its
+    distance from the cell's south-west corner in 1e-7 degrees; the element id times 4 plus its
+    type, 0 for none; the area's id, 0 for none. Every number is a varint: 7 bits a byte, the
+    lowest first, the high bit set on every byte but the last.
     """
     out = bytearray()
     for number, lat, lon, osm_type, osm_id, area in houses:
@@ -370,7 +371,7 @@ def pack_houses(houses: list[tuple[str, int, int, int, int, int]]) -> bytes:
         out += text
         _varint((lat + 900_000_000) % ADDRESS_CELL, out)
         _varint((lon + 1_800_000_000) % ADDRESS_CELL, out)
-        _varint(osm_id * 4 + osm_type, out)
+        _varint(osm_id * 4 + osm_type if osm_id else 0, out)
         _varint(area, out)
     return bytes(out)
 
@@ -733,7 +734,9 @@ def _houses(db: sqlite3.Connection, street_ids: dict[str, int], area_ids: dict[s
 
     One house per street and number within about 55 m. A plain address comes before an element
     with a name (a shop in the building), and one that names its postcode and town before one that
-    does not.
+    does not. A house that only a named element gives has no element: the element is the place,
+    which is listed under its name with this address, and a house's row must not open the place's
+    page under the house's name.
     """
     cells: dict[int, list[tuple]] = {}
     current = None
@@ -747,8 +750,8 @@ def _houses(db: sqlite3.Connection, street_ids: dict[str, int], area_ids: dict[s
             yield street_ids[current] * ADDRESS_STREET + cell, pack_houses(houses)
         cells.clear()
 
-    for street, number, lat, lon, osm_type, osm_id, area in db.execute(
-            "SELECT street, number, lat, lon, osm_type, osm_id, area FROM staged "
+    for street, number, lat, lon, osm_type, osm_id, area, named in db.execute(
+            "SELECT street, number, lat, lon, osm_type, osm_id, area, named FROM staged "
             "ORDER BY street, number, named, area IS NULL, osm_type, osm_id"):
         if street != current:
             yield from flush()
@@ -761,7 +764,7 @@ def _houses(db: sqlite3.Connection, street_ids: dict[str, int], area_ids: dict[s
             continue
         kept.setdefault(lat // _SAME_ADDRESS, []).append((lat, lon))
         cells.setdefault(address_cell_of(lat, lon), []).append(
-            (number, lat, lon, osm_type, osm_id, area_ids[area] if area is not None else 0))
+            (number, lat, lon, 0 if named else osm_type, 0 if named else osm_id, area_ids[area] if area is not None else 0))
     yield from flush()
 
 

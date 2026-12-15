@@ -284,6 +284,14 @@ class FileTest(unittest.TestCase):
             search.check(self.path, "seldwyla")
         self.assertIn("no place", str(raised.exception))
 
+    def test_a_house_only_a_named_place_gives_has_no_element(self):
+        read = canned()
+        read["addresses"] = [("Bahnhofstrasse", "12", 470_012_000, 80_012_000, 0, 10, "8999 Seldwyla", 1),
+                             ("Bahnhofstrasse", "10", 470_011_000, 80_011_000, 1, 30, None, 0)]
+        search.write(self.path, "seldwyla", read)
+        self.assertEqual([(number, osm_type, osm_id) for _, number, _, _, osm_type, osm_id, _ in houses(self.path)],
+                         [("10", 1, 30), ("12", 0, 0)])
+
     def test_a_plain_address_wins_over_a_named_place_at_the_same_spot(self):
         read = canned()
         read["addresses"].append(("Bahnhofstrasse", "12", 470_012_100, 80_012_100, 1, 500, None, 0))
@@ -333,7 +341,8 @@ class FileTest(unittest.TestCase):
         for lat, lon in ((470_012_000, 80_012_000), (-337_000_001, -703_999_999), (0, 0), (-1, -1),
                          (899_999_999, 1_799_999_999), (-900_000_000, -1_800_000_000)):
             cell = search.address_cell_of(lat, lon)
-            packed = [("12a", lat, lon, 1, 123_456_789_012, 7), ("№ 5", lat, lon, 0, 1, 0), ("1", lat, lon, 2, 2 ** 40, 300)]
+            packed = [("12a", lat, lon, 1, 123_456_789_012, 7), ("№ 5", lat, lon, 0, 1, 0), ("1", lat, lon, 2, 2 ** 40, 300),
+                      ("2", lat, lon, 0, 0, 0)]
             self.assertEqual(search.unpack_houses(cell, search.pack_houses(packed)), packed, (lat, lon))
         self.assertEqual(search.pack_houses([("7", 470_000_005, 80_000_300, 1, 5, 0)]), bytes([1, 0x37, 5, 0xAC, 0x02, 21, 0]))
         self.assertEqual(search.pack_houses([]), b"")
@@ -463,15 +472,17 @@ class ExtractTest(unittest.TestCase):
         self.assertEqual(sorted(houses(self.path), key=lambda house: (house[0], house[1], house[2])), [
             ("Bahnhofstrasse", "10", 470_011_000, 80_011_000, 0, 30, "8999 Seldwyla"),
             ("Bahnhofstrasse", "12", 470_002_000, 80_802_000, 0, 34, "8998 Unterwil"),
-            ("Bahnhofstrasse", "12", 470_012_000, 80_012_000, 0, 10, "8999 Seldwyla"),
+            ("Bahnhofstrasse", "12", 470_012_000, 80_012_000, 0, 0, "8999 Seldwyla"),
             ("Bahnhofstrasse", "12a", 470_011_100, 80_011_100, 0, 31, "8999 Seldwyla"),
             ("Hinterwil", "2", 470_051_000, 80_851_000, 0, 35, None),
-            ("Kirchgasse", "3", 470_020_000, 80_020_000, 1, 100, None),
+            ("Kirchgasse", "3", 470_020_000, 80_020_000, 0, 0, None),
             ("Kirchgasse", "5", 470_025_000, 80_025_000, 1, 130, "8999 Seldwyla"),
             ("Kirchgasse", "7", 470_026_000, 80_026_000, 0, 33, "Seldwyla"),
             ("Kirchgasse", "9", 470_026_000, 80_026_000, 0, 33, "Seldwyla"),
         ])
         self.assertEqual(self.rows("SELECT COUNT(*) FROM address"), [(3,)], "a street's houses in one part of the map are one row")
+        # The café's and the restaurant's addresses are houses without an element: the element is the place.
+        self.assertEqual(self.rows("SELECT osm_id FROM place WHERE number IN ('12', '3') ORDER BY 1"), [(10,), (100,)])
 
     def test_a_streets_words_find_its_addresses(self):
         found = self.rows("SELECT DISTINCT s.name FROM term t JOIN street_word w ON w.term = t.id "
