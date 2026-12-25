@@ -127,7 +127,7 @@ app accepts a downloaded file only with this size and SHA-256, wherever it came 
 | --- | --- |
 | `<kind>.schema` | The schema of the files, with its version, such as `openmaptiles@3.16.0` or `shortbread@1.1` for tiles and `pubky-maps-search@1` for search files. The app draws tiles with the style for their schema, and reads a search file only in a format it knows. |
 | `<kind>.tool` | What made the files, with its version, such as `planetiler@0.11.2`. |
-| `<kind>.release` | When the source the files were cut from was built (VersaTiles' planet files only). |
+| `<kind>.release` | When the source the files were cut or built from was released (VersaTiles' planet files and Overture Maps releases). |
 | `tiles.inputs` | With Planetiler: the inputs besides each region's extract, with their sizes and SHA-256. For people; the app ignores it. |
 | `boundaries.release` | The day the index of regions was fetched from Geofabrik. |
 
@@ -154,6 +154,7 @@ Every file of a kind in the manifest was made by the same tool from the same bui
   | `tiles` | The map: PMTiles 3, gzip, vector tiles in `sources.tiles.schema`, zoom 0 to 14. Always there. |
   | `landcover` | The land cover: PMTiles 3, gzip, zoom 0 to 10. Only from the VersaTiles builder; the OpenMapTiles schema has land cover in `tiles`. |
   | `search` | [The search file](search.md): an SQLite database of the region's named places, addresses and place details, built from the region's extract. Only from the Planetiler builder. Every region of a build has one, or none has. |
+  | `overture` | [The Overture places file](overture.md): an SQLite database of open Overture Maps places inside the region that do not match OpenStreetMap's search file. |
 
   A later build may add kinds, such as routing data, each with its entry in `sources`. A kind a
   build does not make is left out.

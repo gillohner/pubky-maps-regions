@@ -151,6 +151,22 @@ class BuildTest(unittest.TestCase):
         del built["sources"]["search"]
         self.assertEqual(manifest.validate(built), ["sources search: missing"])
 
+    def test_a_region_with_an_overture_file_names_it_and_credits_it_in_release_notes(self):
+        from regionpacks import release
+
+        listed, built = geofabrik.Index(support.small_index()).selection("europe", None)
+        packs = {r.id: support.region_packs(r.id, search=True, overture=True) for r in built}
+        built_doc = self.with_search(packs)
+        self.assertEqual(built_doc["sources"]["overture"],
+                         {"schema": "pubky-maps-overture@1", "tool": "duckdb@2.0.1", "release": "2026-12-16"})
+        swiss = next(r for r in built_doc["regions"] if r["id"] == "switzerland")
+        self.assertEqual(list(swiss["files"]), ["tiles", "overture", "search"])
+        self.assertEqual(manifest.validate(built_doc), [])
+        self.assertEqual(manifest.unsignable(built_doc), [])
+        body = release.describe(built_doc, "planetiler")
+        self.assertIn("Overture places: unmatched Overture Maps places (pubky-maps-overture 1, release 2026-12-16", body)
+        self.assertIn("Overture Maps Foundation (CDLA-Permissive-2.0)", body)
+
     def test_regions_of_one_planetiler_build_may_hold_data_of_different_days(self):
         listed, packs = geofabrik.Index(support.small_index()).selection("europe")
         facts = {r.id: support.region_packs(r.id) for r in packs}

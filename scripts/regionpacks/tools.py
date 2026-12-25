@@ -7,9 +7,10 @@
   remote planet file over HTTP range requests: the world pack, and the fallback builder.
 - `pmtiles` (https://github.com/protomaps/go-pmtiles, BSD-3-Clause) keeps the tiles that touch a
   polygon, and checks archives.
+- `duckdb` (https://github.com/duckdb/duckdb, MIT) reads Overture Maps GeoParquet files.
 
 The pinned downloads are Linux x86-64 builds, which is what the workflow's runners are. On another
-system, install the same versions yourself and name them in PLANETILER, VERSATILES and PMTILES.
+system, install the same versions yourself and name them in PLANETILER, VERSATILES, PMTILES and DUCKDB.
 
 A tool runs without the GitHub token of the job (GITHUB_TOKEN, GH_TOKEN): none of them needs it.
 """
@@ -47,6 +48,12 @@ PINNED = {
         "url": "https://github.com/protomaps/go-pmtiles/releases/download/v1.31.2/go-pmtiles_1.31.2_Linux_x86_64.tar.gz",
         "sha256": "3ed7dbf4ec2e6dfe5e25b6f70d1ffc932729f93c86db353bf514dd71010a312f",
         "version_args": ("version",),
+    },
+    "duckdb": {
+        "version": "2.0.1",
+        "url": "https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz",
+        "sha256": "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca",
+        "version_args": ("--version",),
     },
 }
 
@@ -132,7 +139,8 @@ def _checked(name: str, binary: Path) -> Path:
     """The binary, once it has answered with the pinned version."""
     pin = PINNED[name]
     answer = run([str(binary), *pin["version_args"]], timeout=60)
-    if pin["version"] not in answer.replace(",", " ").split():
+    tokens = answer.replace(",", " ").split()
+    if pin["version"] not in tokens and f"v{pin['version']}" not in tokens:
         raise ToolError(f"{binary} is not {name} {pin['version']}: {answer.strip()[:200]}")
     return binary
 

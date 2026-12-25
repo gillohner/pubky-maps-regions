@@ -14,6 +14,7 @@ largest (Sweden) 1.7 GB. The packs are the files of this repository's
 | --- | --- |
 | `<region>.openmaptiles.pmtiles` | The region's map: vector tiles in the OpenMapTiles schema, zoom 0 to 14, built from the region's OpenStreetMap extract |
 | `<region>.search.db` | The region's search: its named places, its addresses by street and house number, and the details of its places (opening hours, phone, website), built from the same extract |
+| `<region>.overture.db` | Overture Maps places (`confidence >= 0.80`) inside the region that are missing from OpenStreetMap, kept separate from OpenStreetMap's search file |
 | `world.osm-vector.pmtiles`, `world.landcover-vector.pmtiles` | The whole world at zoom 0 to 6 in the Shortbread schema, with land cover: the map around the regions |
 | `boundaries-<continent>.geojson.gz` | The polygon of every region, to find the region a place is in |
 | `regions.unsigned.json` | The manifest as the build wrote it: every region and file with its size and SHA-256 |
@@ -41,6 +42,10 @@ largest (Sweden) 1.7 GB. The packs are the files of this repository's
   [Geofabrik](https://download.geofabrik.de/)'s extracts of each region (ODbL 1.0).
 - **Search file of a region:** read from the same extract with
   [pyosmium](https://osmcode.org/pyosmium/). It holds OpenStreetMap data only (ODbL).
+- **Overture places file of a region:** built from [Overture Maps](https://overturemaps.org/)
+  `places/place` GeoParquet releases with [DuckDB](https://duckdb.org/) 2.0.1, filtered to places
+  not matched in `<region>.search.db`: Overture Maps Foundation (CDLA-Permissive-2.0), Foursquare
+  (Apache-2.0) and AllThePlaces (CC0-1.0). See [The Overture places file](docs/overture.md).
 - **Tiles of a region:** built with [Planetiler](https://github.com/onthegomap/planetiler) in the
   [OpenMapTiles](https://openmaptiles.org/) schema. The schema is © OpenMapTiles,
   [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/): a map drawn from these tiles credits
@@ -154,7 +159,7 @@ In the app, add the address of the mirror's `regions.json` to the region servers
 | `.github/workflows/build.yml` | Builds a continent's packs into a pre-release, monthly and by hand |
 | `.github/workflows/rerun.yml` | Runs a build's failed jobs again when they only could not reach Geofabrik |
 | `.github/workflows/test.yml` | Runs the tests on every pull request |
-| `docs/` | [The manifest](docs/manifest.md), [the search file](docs/search.md), [the pipeline](docs/pipeline.md), [decisions](docs/decisions.md) |
+| `docs/` | [The manifest](docs/manifest.md), [the search file](docs/search.md), [the Overture places file](docs/overture.md), [the pipeline](docs/pipeline.md), [decisions](docs/decisions.md) |
 
 ## Licence
 

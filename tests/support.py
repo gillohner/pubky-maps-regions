@@ -126,6 +126,7 @@ SOURCES = {
     "landcover-vector": ("landcover", {"schema": "versatiles/landcover@1.0", "tool": "versatiles@5.17.1",
                                        "release": "2026-11-02"}, None),
     "search": ("search", {"schema": "pubky-maps-search@1", "tool": "pyosmium@4.4.0"}, "2026-12-12T21:21:21Z"),
+    "overture": ("overture", {"schema": "pubky-maps-overture@1", "tool": "duckdb@2.0.1", "release": "2026-12-16"}, None),
 }
 
 
@@ -138,12 +139,15 @@ def pack_facts(name: str, size: int = 1000, output: str = "openmaptiles", sha: s
             "tiles": 7, "source": dict(source), "data": data}
 
 
-def region_packs(region_id: str, size: int = 1000, builder: str = "planetiler", search: bool = False) -> dict:
+def region_packs(region_id: str, size: int = 1000, builder: str = "planetiler", search: bool = False,
+                 overture: bool = False) -> dict:
     stem = region_id.replace("/", "-")
     if builder == "planetiler":
         packs = {"openmaptiles": pack_facts(f"{stem}.openmaptiles.pmtiles", size)}
         if search:
             packs["search"] = pack_facts(f"{stem}.search.db", size // 4 + 1, "search")
+        if overture:
+            packs["overture"] = pack_facts(f"{stem}.overture.db", size // 8 + 1, "overture")
         return packs
     return {"osm-vector": pack_facts(f"{stem}.osm-vector.pmtiles", size, "osm-vector"),
             "landcover-vector": pack_facts(f"{stem}.landcover-vector.pmtiles", size // 10 + 1, "landcover-vector")}
