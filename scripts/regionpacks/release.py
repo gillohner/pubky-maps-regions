@@ -187,6 +187,13 @@ def describe(manifest: dict, builder: str) -> str:
     if found:
         made += (f"- Search: each region's places, addresses and place details from the same extract "
                  f"({found['schema'].replace('@', ' ')}, built with {found['tool'].replace('@', ' ')}).\n")
+    overture = manifest["sources"].get("overture")
+    if overture:
+        made += (f"- Overture places: unmatched Overture Maps places "
+                 f"({overture['schema'].replace('@', ' ')}, release {overture.get('release', '?')}, "
+                 f"built with {overture['tool'].replace('@', ' ')}).\n")
+        credit += ("Overture places: Overture Maps Foundation (CDLA-Permissive-2.0), "
+                   "Foursquare (Apache-2.0), AllThePlaces (CC0-1.0). ")
     return (
         "Region packs for Pubky Maps, built by this repository's `build` workflow.\n\n"
         f"- {numbers['regions']} regions, {numbers['files']} files, {numbers['bytes'] / 1e9:.2f} GB; "
