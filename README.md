@@ -73,10 +73,11 @@ plus about ten times the region's extract (Sweden: a 1.1 GB extract, 6.9 GB of t
 a 1.7 GB pack). The search file also needs [pyosmium](https://osmcode.org/pyosmium/) 4.4.0 and
 memory of about three times the extract. The tools,
 [Planetiler](https://github.com/onthegomap/planetiler) 0.11.2 (its launcher, which brings its own
-Java), [`versatiles`](https://github.com/versatiles-org/versatiles-rs) 5.17.1 and
-[`pmtiles`](https://github.com/protomaps/go-pmtiles) 1.31.2, are downloaded into `work/` and checked
-against pinned SHA-256 sums. On another system, install these versions yourself and set
-`PLANETILER`, `VERSATILES` and `PMTILES` to their paths.
+Java), [`versatiles`](https://github.com/versatiles-org/versatiles-rs) 5.17.1,
+[`pmtiles`](https://github.com/protomaps/go-pmtiles) 1.31.2 and
+[DuckDB](https://duckdb.org/) 2.0.1, are downloaded into `work/` and checked against pinned SHA-256
+sums. On another system, install these versions yourself and set `PLANETILER`, `VERSATILES`,
+`PMTILES` and `DUCKDB` to their paths.
 
 1. List the regions and pick an id:
 

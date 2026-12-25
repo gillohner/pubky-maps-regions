@@ -1128,22 +1128,21 @@ def write_duplicates_file(path: Path, release: str,
     return {"release": release, "size": path.stat().st_size, "sha256": sha256_of(path)}
 
 
-def write_plan_info(path: Path, release: str, parts: list[dict] | list[str], mirror: str,
+def write_plan_info(path: Path, release: str, parts: list[dict], mirror: str,
                     duplicates_facts: dict) -> dict:
     """Writes `<plan>/overture.json` pinning the Overture release, STAC parts and duplicates digest."""
     _release_date(f"overture@{release}")
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    serial_parts: list[dict | str] = []
+    serial_parts: list[dict] = []
     for part in parts:
-        if isinstance(part, str):
-            serial_parts.append(part)
-        else:
-            serial_parts.append({
-                "id": part.get("id", ""),
-                "bbox": [float(v) for v in part["bbox"]],
-                "assets": dict(part["assets"]),
-            })
+        if not isinstance(part, dict):
+            raise PackError("plan info parts must be STAC objects, not strings")
+        serial_parts.append({
+            "id": part.get("id", ""),
+            "bbox": [float(v) for v in part["bbox"]],
+            "assets": dict(part["assets"]),
+        })
     info = {
         "release": release,
         "mirror": mirror,
@@ -1173,31 +1172,28 @@ def read_plan_info(plan_dir: Path) -> dict:
     parts = info.get("parts")
     if not isinstance(parts, list) or not parts:
         raise PackError(f"{path}: missing or empty 'parts'")
-    parsed_parts: list[dict | str] = []
+    parsed_parts: list[dict] = []
     for part in parts:
-        if isinstance(part, str) and part:
-            parsed_parts.append(part)
-        elif isinstance(part, dict):
-            bbox = part.get("bbox")
-            assets = part.get("assets")
-            if (not isinstance(bbox, list) or len(bbox) != 4
-                    or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v))
-                           for v in bbox)):
-                raise PackError(f"{path}: invalid part bbox")
-            west, south, east, north = (float(v) for v in bbox)
-            if west > east or south > north:
-                raise PackError(f"{path}: inverted part bbox")
-            if (not isinstance(assets, dict) or not assets
-                    or any(not isinstance(k, str) or not k or not isinstance(v, str)
-                           or urllib.parse.urlsplit(v).scheme != "https" for k, v in assets.items())):
-                raise PackError(f"{path}: invalid part assets")
-            parsed_parts.append({
-                "id": str(part.get("id", "")),
-                "bbox": (west, south, east, north),
-                "assets": dict(assets),
-            })
-        else:
+        if not isinstance(part, dict):
             raise PackError(f"{path}: invalid part entry")
+        bbox = part.get("bbox")
+        assets = part.get("assets")
+        if (not isinstance(bbox, list) or len(bbox) != 4
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v))
+                       for v in bbox)):
+            raise PackError(f"{path}: invalid part bbox")
+        west, south, east, north = (float(v) for v in bbox)
+        if west > east or south > north:
+            raise PackError(f"{path}: inverted part bbox")
+        if (not isinstance(assets, dict) or not assets
+                or any(not isinstance(k, str) or not k or not isinstance(v, str)
+                       or urllib.parse.urlsplit(v).scheme != "https" for k, v in assets.items())):
+            raise PackError(f"{path}: invalid part assets")
+        parsed_parts.append({
+            "id": str(part.get("id", "")),
+            "bbox": (west, south, east, north),
+            "assets": dict(assets),
+        })
     dups = info.get("duplicates")
     if (not isinstance(dups, dict) or not isinstance(dups.get("size"), int) or isinstance(dups.get("size"), bool)
             or dups["size"] <= 0 or not isinstance(dups.get("sha256"), str)

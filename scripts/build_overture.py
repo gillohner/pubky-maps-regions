@@ -55,6 +55,8 @@ def main() -> None:
                 raise ValueError(f"invalid release {args.release!r}")
             overture._release_date(f"overture@{args.release}")
         if args.write_duplicates:
+            if args.plan_info and args.parquet:
+                raise ValueError("--plan-info requires STAC discovery (omit --parquet)")
             duckdb_bin = tools.tool("duckdb", work / "tools")
             if args.parquet:
                 release = args.release or "1970-01-01.0"

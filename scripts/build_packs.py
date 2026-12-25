@@ -4,11 +4,12 @@
 With the planetiler builder (the default), for each region: download its OpenStreetMap extract
 from Geofabrik and check it against Geofabrik's MD5 sum, build the tiles that touch its polygon
 with Planetiler (OpenMapTiles schema, zoom 0 to 14), check the pack (PMTiles 3, gzip, zooms, under
-2 GiB) and hash it. Planetiler's other inputs come from --inputs (fetch_inputs.py). Then the region's search file (its named places, addresses and place details; docs/search.md) is
-built from the same extract with pyosmium (requirements-search.txt), checked and hashed, followed
-by its Overture Maps places file (<region>.overture.db; docs/overture.md) built with DuckDB 2.0.1
-against the search file and release-wide duplicate links (--overture-dups). --no-search leaves out
-the search file (and needs --no-overture); --no-overture leaves out Overture places.
+2 GiB) and hash it. Planetiler's other inputs come from --inputs (fetch_inputs.py). Then the
+region's search file (its named places, addresses and place details; docs/search.md) is built from
+the same extract with pyosmium (requirements-search.txt), checked and hashed, followed by its
+Overture Maps places file (<region>.overture.db; docs/overture.md) built with DuckDB 2.0.1 against
+the search file and release-wide duplicate links (--overture-dups). --no-search leaves out the
+search file (and needs --no-overture); --no-overture leaves out Overture places.
 
 With the versatiles builder (the fallback), for each region and each tile set (the map, zoom 0 to
 14; land cover, zoom 0 to 10): read the polygon's bounding box out of VersaTiles' planet file, keep

@@ -515,10 +515,12 @@ class DuckDbAndCliTest(unittest.TestCase):
         out_dir = self.root / "out"
         work_dir = self.root / "work"
         temp_dir = work_dir / "duckdb-tmp"
-        with mock.patch.dict("os.environ", {"DUCKDB": str(self.duckdb)}):
+        stac_parts = [{"id": "00009", "bbox": (4.0, 42.0, 35.0, 48.0), "assets": {"aws": "https://x/0.parquet"}}]
+        with mock.patch.dict("os.environ", {"DUCKDB": str(self.duckdb)}), \
+                mock.patch.object(overture, "discover_release", return_value=("2026-12-16.0", stac_parts)):
             for argv in (
                 ["build_overture", "--write-duplicates", str(dup_file), "--plan-info", str(plan_info),
-                 "--release", "2026-12-16.0", "--parquet", "local.parquet", "--memory-limit", "4GB",
+                 "--release", "2026-12-16.0", "--memory-limit", "4GB",
                  "--work", str(work_dir)],
                 ["build_overture", "--region", "liechtenstein", "--search", str(self.search_db),
                  "--out", str(out_dir), "--index", str(self.index_file),
@@ -609,6 +611,9 @@ class DuckDbAndCliTest(unittest.TestCase):
             (dict(valid, release=" 2026-12-16.0 "), "release"),
             (dict(valid, mirror="gcp"), "invalid mirror"),
             (dict(valid, parts=[]), "parts"),
+            (dict(valid, parts=["local.parquet"]), "invalid part entry"),
+            (dict(valid, parts=["https://x/0.parquet"]), "invalid part entry"),
+            (dict(valid, parts=[valid["parts"][0], "https://x/1.parquet"]), "invalid part entry"),
             (dict(valid, parts=[{"id": "0", "bbox": ["x", 0, 1, 1], "assets": {"aws": "https://x/0.parquet"}}]),
              "invalid part bbox"),
             (dict(valid, parts=[{"id": "0", "bbox": [True, 0, 1, 1], "assets": {"aws": "https://x/0.parquet"}}]),
@@ -629,6 +634,21 @@ class DuckDbAndCliTest(unittest.TestCase):
             with self.assertRaises(cut.PackError, msg=repr(payload)) as raised:
                 overture.read_plan_info(plan_dir)
             self.assertIn(expected, str(raised.exception))
+
+        with self.assertRaises(cut.PackError):
+            overture.write_plan_info(
+                plan_dir / overture.PLAN_INFO_FILE, "2026-12-16.0", ["local.parquet"], "aws",
+                {"size": 10, "sha256": "a" * 64},
+            )
+
+        with mock.patch.object(sys, "argv", [
+            "build_overture", "--write-duplicates", str(plan_dir / "dups.json"),
+            "--plan-info", str(plan_dir / overture.PLAN_INFO_FILE), "--parquet", "local.parquet",
+        ]):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    build_overture.main()
+        self.assertIn("--plan-info requires STAC discovery", str(raised.exception))
 
 
 if __name__ == "__main__":
