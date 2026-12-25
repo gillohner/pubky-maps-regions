@@ -13,10 +13,11 @@ from pathlib import Path
 from unittest import mock
 
 import support
-from regionpacks import cut, geofabrik, github, manifest, planetiler, release, search, tools
+from regionpacks import cut, geofabrik, github, manifest, overture, planetiler, release, search, tools
 
 REAL_SNAPSHOT, REAL_INFO = geofabrik.SNAPSHOT, geofabrik.SNAPSHOT_INFO
 REAL_SEARCH_BUILD = search.build
+REAL_OVERTURE_BUILD = overture.build
 list_regions = importlib.import_module("list_regions")
 update_index = importlib.import_module("update_index")
 plan_build = importlib.import_module("plan_build")
@@ -117,6 +118,17 @@ class ScriptsTest(unittest.TestCase):
         self.extract_downloads: list[str] = []
         self.no_search: set[str] = set()
         self.searched: list[str] = []
+        self.no_overture: set[str] = set()
+        self.overtured: list[str] = []
+        self.fake_duckdb = self.root / "duckdb"
+        self.fake_duckdb.write_text(f"#!{sys.executable}\nprint('v2.0.1')\n", encoding="utf-8")
+        self.fake_duckdb.chmod(0o755)
+        self.overture_dups = self.root / "overture" / "overture-dups.json"
+        self.overture_dups_facts = overture.write_duplicates_file(
+            self.overture_dups, "2026-12-16.0", frozenset(("chain.ch",)), frozenset(("geo:47.1,8.1",)),
+        )
+        self.overture_parts = [{"id": "00009", "bbox": [-180.0, -90.0, 180.0, 90.0],
+                                "assets": {"aws": "https://example.org/00009.parquet"}}]
 
         def download(url, to, sha256=None, **_):
             if url.startswith("https://example.org/"):  # an extract of the small index, or its MD5 sum
@@ -144,7 +156,8 @@ class ScriptsTest(unittest.TestCase):
         self.output = self.root / "github-output"
         for patch in (
             mock.patch.dict(os.environ, {"VERSATILES": str(versatiles), "PMTILES": str(pmtiles),
-                                         "PLANETILER": str(fake_planetiler), "GITHUB_TOKEN": "ghs_job-token",
+                                         "PLANETILER": str(fake_planetiler), "DUCKDB": str(self.fake_duckdb),
+                                         "GITHUB_TOKEN": "ghs_job-token",
                                          "GITHUB_OUTPUT": str(self.output), "GITHUB_REPOSITORY": support.REPO}),
             mock.patch.object(planetiler, "NATURAL_EARTH", tuple(pins)),
             mock.patch.object(tools, "download", download),
@@ -152,6 +165,9 @@ class ScriptsTest(unittest.TestCase):
             mock.patch.object(geofabrik, "SNAPSHOT_INFO", self.info_file),
             mock.patch.object(github, "GitHub", Hub),
             mock.patch.object(search, "build", self.search),
+            mock.patch.object(overture, "build", self.overture),
+            mock.patch.object(overture, "discover_release",
+                              lambda release_tag=None: (release_tag or "2026-12-16.0", self.overture_parts)),
             mock.patch.object(cut, "sleep"),
             mock.patch.object(planetiler, "sleep"),
         ):
@@ -168,13 +184,32 @@ class ScriptsTest(unittest.TestCase):
         self.searched.append(region_id)
         return support.fake_search(extract, region_id, out_dir)
 
-    def packs(self, *args, builder="planetiler"):
+    def overture(self, region, search_db, out_dir, duckdb_bin, parts, ov_release, **kwargs):
+        """In overture.build's place: a real Overture places file, without DuckDB."""
+        assert Path(search_db).exists(), "search.db must be built before overture.db"
+        if region.id in self.no_overture:
+            raise cut.PackError(f"{region.id}.overture.db could not be built")
+        self.overtured.append(region.id)
+        return support.fake_overture(region.id, out_dir, release=ov_release)
+
+    def write_plan_overture(self):
+        overture.write_plan_info(
+            self.root / "plan" / overture.PLAN_INFO_FILE,
+            "2026-12-16.0",
+            self.overture_parts,
+            "aws",
+            self.overture_dups_facts,
+        )
+
+    def packs(self, *args, builder="planetiler", overture_dups=True):
         """Runs build_packs.py; with the planetiler builder, with the test's inputs."""
         extra = ["--builder", builder]
         if builder == "planetiler":
             extra += ["--inputs", self.inputs]
             if (self.root / "plan" / "inputs.json").exists():
                 extra += ["--plan", self.root / "plan"]
+            if overture_dups and "--no-overture" not in args:
+                extra += ["--overture-dups", self.overture_dups]
         return run(build_packs, *args, "--out", self.root / "out", "--work", self.root / "work", *extra)
 
     def finish(self, *args):
@@ -404,19 +439,23 @@ class ScriptsTest(unittest.TestCase):
 
     # open_release, build_packs, build_finish
 
-    def build(self, *plan_args, upload=True, builder="planetiler"):
-        self.plan(*plan_args, "--builder", builder)
+    def build(self, *plan_args, upload=True, builder="planetiler", with_overture=True):
+        self.plan(*plan_args, "--builder", builder, *([] if with_overture else ["--no-overture"]))
         plan = json.loads((self.root / "plan" / "plan.json").read_text())
         tag = plan["tag"]
         test = ["--test"] if plan["test"] else []
         if builder == "planetiler":
             (self.root / "plan" / "inputs.json").write_bytes((self.inputs / "inputs.json").read_bytes())
+            if with_overture:
+                self.write_plan_overture()
         if upload:
             code, printed = run(open_release, "--tag", tag, "--target", "abc123", "--builder", builder, *test)
             self.assertEqual(code, 0, printed)
         for number, ids in enumerate(plan["chunks"], start=1):
             args = ["--regions", ",".join(ids), "--index", self.root / "plan" / "index-v1.json",
                     "--facts", self.root / "facts" / f"packs-{number}.json"]
+            if builder == "planetiler" and not with_overture:
+                args.append("--no-overture")
             code, printed = self.packs(*args, *(["--upload", "--tag", tag, *test] if upload else []), builder=builder)
             self.assertEqual(code, 0, printed)
         return plan
@@ -427,22 +466,26 @@ class ScriptsTest(unittest.TestCase):
         self.assertEqual(list((self.root / "out").iterdir()), [], "each pack is deleted once it is uploaded")
         self.assertEqual(sorted(p.name for p in (self.root / "work").glob("*.osm.pbf")), [], "and each extract")
         self.assertEqual(sorted(Hub.uploads), [
-            "bayern.openmaptiles.pmtiles", "bayern.search.db", "berlin.openmaptiles.pmtiles", "berlin.search.db",
-            "liechtenstein.openmaptiles.pmtiles", "liechtenstein.search.db",
-            "switzerland.openmaptiles.pmtiles", "switzerland.search.db"])
+            "bayern.openmaptiles.pmtiles", "bayern.overture.db", "bayern.search.db",
+            "berlin.openmaptiles.pmtiles", "berlin.overture.db", "berlin.search.db",
+            "liechtenstein.openmaptiles.pmtiles", "liechtenstein.overture.db", "liechtenstein.search.db",
+            "switzerland.openmaptiles.pmtiles", "switzerland.overture.db", "switzerland.search.db"])
         self.assertEqual(sorted(self.extract_downloads), ["bayern", "berlin", "liechtenstein", "switzerland"])
         self.assertEqual(sorted(self.searched), ["bayern", "berlin", "liechtenstein", "switzerland"])
+        self.assertEqual(sorted(self.overtured), ["bayern", "berlin", "liechtenstein", "switzerland"])
         code, printed = self.finish("--upload")
         self.assertEqual(code, 0, printed)
         self.assertIn("matches its manifest and is ready to be signed", printed)
-        self.assertEqual(Hub.uploads[8:], ["world.osm-vector.pmtiles", "world.landcover-vector.pmtiles",
-                                           "boundaries-europe.geojson.gz", "regions.unsigned.json"])
+        self.assertEqual(Hub.uploads[12:], ["world.osm-vector.pmtiles", "world.landcover-vector.pmtiles",
+                                            "boundaries-europe.geojson.gz", "regions.unsigned.json"])
         published = Hub.releases[tag]
         self.assertTrue(published["prerelease"])
         self.assertEqual(published["name"], f"Region packs {tag}")
-        self.assertIn("4 regions, 11 files", published["body"])
+        self.assertIn("4 regions, 15 files", published["body"])
         self.assertIn("- Search: each region's places, addresses and place details from the same extract "
                       "(pubky-maps-search 1, built with pyosmium 4.4.0).\n", published["body"])
+        self.assertIn("- Overture places: unmatched Overture Maps places "
+                      "(pubky-maps-overture 1, release 2026-12-16, built with duckdb 2.0.1).\n", published["body"])
         self.assertEqual(release.builder_of(published), "planetiler")
 
         unsigned = self.root / "out" / "regions.unsigned.json"
@@ -461,11 +504,17 @@ class ScriptsTest(unittest.TestCase):
         self.assertEqual(swiss["extract"], {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
         self.assertEqual(swiss["data"], "2026-12-12T21:21:21Z")
         self.assertEqual(document["sources"]["search"], {"schema": "pubky-maps-search@1", "tool": "pyosmium@4.4.0"})
-        self.assertEqual(list(swiss["files"]), ["tiles", "search"])
+        self.assertEqual(document["sources"]["overture"],
+                         {"schema": "pubky-maps-overture@1", "tool": "duckdb@2.0.1", "release": "2026-12-16"})
+        self.assertEqual(list(swiss["files"]), ["tiles", "overture", "search"])
         self.assertTrue(swiss["files"]["search"]["url"].endswith(f"/{tag}/switzerland.search.db"))
+        self.assertTrue(swiss["files"]["overture"]["url"].endswith(f"/{tag}/switzerland.overture.db"))
         stored = Hub.releases[tag]["assets"]["switzerland.search.db"]
         self.assertEqual((swiss["files"]["search"]["size"], "sha256:" + swiss["files"]["search"]["sha256"]),
                          (stored["size"], stored["digest"]))
+        stored_ov = Hub.releases[tag]["assets"]["switzerland.overture.db"]
+        self.assertEqual((swiss["files"]["overture"]["size"], "sha256:" + swiss["files"]["overture"]["sha256"]),
+                         (stored_ov["size"], stored_ov["digest"]))
 
         edges = json.loads(gzip.decompress((self.root / "out" / "boundaries-europe.geojson.gz").read_bytes()))
         self.assertEqual([f["id"] for f in edges["features"]], plan["regions"])
@@ -484,8 +533,8 @@ class ScriptsTest(unittest.TestCase):
         code, printed = self.packs("--regions", "berlin,bayern", "--index", self.root / "plan" / "index-v1.json",
                                    "--upload", "--tag", plan["tag"])
         self.assertEqual(code, 0, printed)
-        self.assertEqual(sorted(Hub.deleted), ["bayern.openmaptiles.pmtiles", "bayern.search.db",
-                                               "berlin.openmaptiles.pmtiles", "berlin.search.db"])
+        self.assertEqual(sorted(Hub.deleted), ["bayern.openmaptiles.pmtiles", "bayern.overture.db", "bayern.search.db",
+                                               "berlin.openmaptiles.pmtiles", "berlin.overture.db", "berlin.search.db"])
         now = {name: asset["id"] for name, asset in Hub.releases[plan["tag"]]["assets"].items()}
         self.assertEqual(sorted(now), sorted(first))
         self.assertNotEqual(now["berlin.openmaptiles.pmtiles"], first["berlin.openmaptiles.pmtiles"])
@@ -495,6 +544,7 @@ class ScriptsTest(unittest.TestCase):
         self.plan("--jobs", "1")
         tag = self.outputs()["tag"]
         (self.root / "plan" / "inputs.json").write_bytes((self.inputs / "inputs.json").read_bytes())
+        self.write_plan_overture()
         run(open_release, "--tag", tag, "--target", "abc")
         facts = self.root / "facts" / "packs-1.json"
         args = ("--regions", "bayern,berlin,liechtenstein,switzerland", "--index", self.root / "plan" / "index-v1.json",
@@ -540,13 +590,15 @@ class ScriptsTest(unittest.TestCase):
         code, printed = run(verify_manifest, self.root / "out" / "regions.unsigned.json", "--unsigned", "--files",
                             self.root / "out", "--all-files")
         self.assertEqual(code, 0, printed)
-        self.assertIn("5 files in", printed)
+        self.assertIn("6 files in", printed)
         self.assertEqual(search.check(self.root / "out" / "liechtenstein.search.db", "liechtenstein")["places"], 1)
+        self.assertEqual(overture.check(self.root / "out" / "liechtenstein.overture.db", "liechtenstein")["places"], 1)
 
     def test_a_region_whose_search_file_fails_is_not_uploaded_at_all(self):
         self.plan("--jobs", "1")
         tag = self.outputs()["tag"]
         (self.root / "plan" / "inputs.json").write_bytes((self.inputs / "inputs.json").read_bytes())
+        self.write_plan_overture()
         run(open_release, "--tag", tag, "--target", "abc")
         self.no_search = {"berlin"}
         code, printed = self.packs("--regions", "bayern,berlin,liechtenstein", "--index",
@@ -554,7 +606,7 @@ class ScriptsTest(unittest.TestCase):
         self.assertIn("1 of 3 regions failed: berlin", str(code))
         self.assertIn("::error::berlin: berlin.search.db holds no place", printed)
         self.assertNotIn("berlin.openmaptiles.pmtiles", Hub.uploads, "a region is its map and its search file")
-        self.assertEqual(len(Hub.uploads), 4)
+        self.assertEqual(len(Hub.uploads), 6)
         self.assertEqual([p.name for p in (self.root / "out").iterdir()], ["packs.json"], "berlin's map is deleted")
         self.assertEqual(sorted(p.name for p in (self.root / "work").glob("*.osm.pbf")), [])
 
@@ -562,22 +614,82 @@ class ScriptsTest(unittest.TestCase):
         self.plan("--jobs", "1")
         tag = self.outputs()["tag"]
         (self.root / "plan" / "inputs.json").write_bytes((self.inputs / "inputs.json").read_bytes())
+        self.write_plan_overture()
         run(open_release, "--tag", tag, "--target", "abc")
         Hub.fail_uploads_of = {"berlin.search.db"}
         code, printed = self.packs("--regions", "bayern,berlin,liechtenstein", "--index",
                                    self.root / "plan" / "index-v1.json", "--upload", "--tag", tag)
         self.assertIn("1 of 3 regions failed: berlin", str(code))
         self.assertEqual(sorted(Hub.releases[tag]["assets"]), [
-            "bayern.openmaptiles.pmtiles", "bayern.search.db", "liechtenstein.openmaptiles.pmtiles",
-            "liechtenstein.search.db"], "berlin's map, uploaded before the failure, is deleted again")
+            "bayern.openmaptiles.pmtiles", "bayern.overture.db", "bayern.search.db",
+            "liechtenstein.openmaptiles.pmtiles", "liechtenstein.overture.db", "liechtenstein.search.db",
+        ], "berlin's map, uploaded before the failure, is deleted again")
         self.assertEqual(Hub.deleted, ["berlin.openmaptiles.pmtiles"])
         self.assertEqual([p.name for p in (self.root / "out").iterdir()], ["packs.json"])
         self.assertEqual(sorted(json.loads((self.root / "out" / "packs.json").read_text())["regions"]),
                          ["bayern", "liechtenstein"])
 
+    def test_a_region_whose_third_file_cannot_be_uploaded_deletes_the_first_two_from_the_release(self):
+        self.plan("--jobs", "1")
+        tag = self.outputs()["tag"]
+        (self.root / "plan" / "inputs.json").write_bytes((self.inputs / "inputs.json").read_bytes())
+        self.write_plan_overture()
+        run(open_release, "--tag", tag, "--target", "abc")
+        Hub.fail_uploads_of = {"berlin.overture.db"}
+        code, printed = self.packs("--regions", "bayern,berlin,liechtenstein", "--index",
+                                   self.root / "plan" / "index-v1.json", "--upload", "--tag", tag)
+        self.assertIn("1 of 3 regions failed: berlin", str(code))
+        self.assertEqual(sorted(Hub.releases[tag]["assets"]), [
+            "bayern.openmaptiles.pmtiles", "bayern.overture.db", "bayern.search.db",
+            "liechtenstein.openmaptiles.pmtiles", "liechtenstein.overture.db", "liechtenstein.search.db",
+        ])
+        self.assertEqual(sorted(Hub.deleted), ["berlin.openmaptiles.pmtiles", "berlin.search.db"])
+        self.assertEqual([p.name for p in (self.root / "out").iterdir()], ["packs.json"])
+
+    def test_a_region_whose_overture_file_fails_is_not_uploaded_at_all(self):
+        self.plan("--jobs", "1")
+        tag = self.outputs()["tag"]
+        (self.root / "plan" / "inputs.json").write_bytes((self.inputs / "inputs.json").read_bytes())
+        self.write_plan_overture()
+        run(open_release, "--tag", tag, "--target", "abc")
+        self.no_overture = {"berlin"}
+        code, printed = self.packs("--regions", "bayern,berlin,liechtenstein", "--index",
+                                   self.root / "plan" / "index-v1.json", "--upload", "--tag", tag)
+        self.assertIn("1 of 3 regions failed: berlin", str(code))
+        self.assertIn("::error::berlin: berlin.overture.db could not be built", printed)
+        self.assertNotIn("berlin.openmaptiles.pmtiles", Hub.uploads)
+        self.assertNotIn("berlin.search.db", Hub.uploads)
+        self.assertEqual(len(Hub.uploads), 6)
+        self.assertEqual([p.name for p in (self.root / "out").iterdir()], ["packs.json"])
+
+    def test_an_overture_build_that_breaks_in_any_way_fails_only_its_region(self):
+        self.plan("--jobs", "1")
+        (self.root / "plan" / "inputs.json").write_bytes((self.inputs / "inputs.json").read_bytes())
+        self.write_plan_overture()
+
+        def read_ov(duckdb_bin, parts, box, geometry=None, **_):
+            if box[0] > 12.0:  # berlin bbox west=13.0
+                raise RuntimeError("Parquet read failed")
+            return []
+
+        for patch in (mock.patch.object(overture, "build", REAL_OVERTURE_BUILD),
+                      mock.patch.object(overture, "read_overture", read_ov)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        code, printed = self.packs("--regions", "bayern,berlin,liechtenstein", "--index",
+                                   self.root / "plan" / "index-v1.json")
+        self.assertIn("1 of 3 regions failed: berlin", str(code))
+        self.assertIn("::error::berlin: berlin.overture.db could not be built: RuntimeError: Parquet read failed", printed)
+        self.assertEqual(sorted(p.name for p in (self.root / "out").iterdir()), [
+            "bayern.openmaptiles.pmtiles", "bayern.overture.db", "bayern.search.db",
+            "liechtenstein.openmaptiles.pmtiles", "liechtenstein.overture.db", "liechtenstein.search.db",
+            "packs.json",
+        ])
+
     def test_a_search_build_that_breaks_in_any_way_fails_only_its_region(self):
         self.plan("--jobs", "1")
         (self.root / "plan" / "inputs.json").write_bytes((self.inputs / "inputs.json").read_bytes())
+        self.write_plan_overture()
         def read(extract):
             if "berlin" in Path(extract).name:
                 raise RuntimeError("PBF error: unexpected EOF")
@@ -595,24 +707,36 @@ class ScriptsTest(unittest.TestCase):
         self.assertIn("1 of 3 regions failed: berlin", str(code))
         self.assertIn("::error::berlin: berlin.search.db could not be built: RuntimeError: PBF error: unexpected EOF", printed)
         self.assertEqual(sorted(p.name for p in (self.root / "out").iterdir()), [
-            "bayern.openmaptiles.pmtiles", "bayern.search.db", "liechtenstein.openmaptiles.pmtiles",
-            "liechtenstein.search.db", "packs.json"], "berlin's map is deleted, and liechtenstein was still built")
+            "bayern.openmaptiles.pmtiles", "bayern.overture.db", "bayern.search.db",
+            "liechtenstein.openmaptiles.pmtiles", "liechtenstein.overture.db", "liechtenstein.search.db",
+            "packs.json",
+        ], "berlin's map is deleted, and liechtenstein was still built")
         self.assertEqual(sorted(p.name for p in (self.root / "work").glob("*.osm.pbf")), [])
 
-    def test_a_job_run_again_builds_a_region_whose_search_file_the_release_lacks(self):
+    def test_a_job_run_again_builds_a_region_whose_search_or_overture_file_the_release_lacks(self):
         self.plan("--jobs", "1")
         tag = self.outputs()["tag"]
         (self.root / "plan" / "inputs.json").write_bytes((self.inputs / "inputs.json").read_bytes())
+        self.write_plan_overture()
         run(open_release, "--tag", tag, "--target", "abc")
         facts = self.root / "facts" / "packs-1.json"
         args = ("--regions", "bayern,berlin", "--index", self.root / "plan" / "index-v1.json", "--facts", facts,
                 "--upload", "--tag", tag, "--resume")
         self.assertEqual(self.packs(*args)[0], 0)
         del Hub.releases[tag]["assets"]["berlin.search.db"]
-        self.searched = []
+        self.searched, self.overtured = [], []
         code, printed = self.packs(*args)
         self.assertEqual(code, 0, printed)
         self.assertEqual(self.searched, ["berlin"])
+        self.assertEqual(self.overtured, ["berlin"])
+        self.assertIn("1/2 bayern: kept from an earlier attempt", printed)
+
+        del Hub.releases[tag]["assets"]["berlin.overture.db"]
+        self.searched, self.overtured = [], []
+        code, printed = self.packs(*args)
+        self.assertEqual(code, 0, printed)
+        self.assertEqual(self.searched, ["berlin"])
+        self.assertEqual(self.overtured, ["berlin"])
         self.assertIn("1/2 bayern: kept from an earlier attempt", printed)
 
     def test_the_log_names_what_each_file_holds(self):
@@ -620,15 +744,30 @@ class ScriptsTest(unittest.TestCase):
         code, printed = self.packs("--regions", "liechtenstein", "--index", self.root / "plan" / "index-v1.json")
         self.assertEqual(code, 0, printed)
         self.assertRegex(printed, r"1/1 liechtenstein: extract 0\.0 MB \(\d+ s\), openmaptiles 0\.0 MB \(7 tiles, \d+ s\), "
-                                  r"search 0\.\d MB \(1 places, 0 addresses, 0 with details, 0 s\), \d+ s")
+                                  r"search 0\.\d MB \(1 places, 0 addresses, 0 with details, 0 s\), "
+                                  r"overture 0\.\d MB \(1 places, 0 matched OSM, 1 with details, 0 s\), \d+ s")
+
+    def test_without_overture_a_build_makes_only_map_and_search(self):
+        plan = self.build("--regions", "liechtenstein", upload=False, with_overture=False)
+        self.assertFalse(plan["overture"])
+        self.assertEqual(self.outputs()["overture"], "false")
+        self.assertEqual(self.overtured, [])
+        self.assertEqual(sorted(p.name for p in (self.root / "out").iterdir()),
+                         ["liechtenstein.openmaptiles.pmtiles", "liechtenstein.search.db"])
+        code, printed = self.finish()
+        self.assertEqual(code, 0, printed)
+        document = json.loads((self.root / "out" / "regions.unsigned.json").read_text())
+        self.assertNotIn("overture", document["sources"])
+        self.assertEqual(list(document["regions"][-1]["files"]), ["tiles", "search"])
 
     def test_without_search_a_build_makes_only_the_map(self):
-        self.plan("--regions", "liechtenstein")
+        self.plan("--regions", "liechtenstein", "--no-overture")
         (self.root / "plan" / "inputs.json").write_bytes((self.inputs / "inputs.json").read_bytes())
         code, printed = self.packs("--regions", "liechtenstein", "--index", self.root / "plan" / "index-v1.json",
-                                   "--no-search")
+                                   "--no-search", "--no-overture")
         self.assertEqual(code, 0, printed)
         self.assertEqual(self.searched, [])
+        self.assertEqual(self.overtured, [])
         self.assertEqual(sorted(p.name for p in (self.root / "out").iterdir()),
                          ["liechtenstein.openmaptiles.pmtiles", "packs.json"])
         code, printed = run(build_finish, "--plan", self.root / "plan", "--facts", self.root / "out" / "packs.json",
@@ -636,15 +775,35 @@ class ScriptsTest(unittest.TestCase):
         self.assertEqual(code, 0, printed)
         document = json.loads((self.root / "out" / "regions.unsigned.json").read_text())
         self.assertNotIn("search", document["sources"])
+        self.assertNotIn("overture", document["sources"])
         self.assertEqual(list(document["regions"][-1]["files"]), ["tiles"])
+
+    def test_overture_requires_search_duplicates_and_matching_plan_info(self):
+        code, _ = self.packs("--regions", "liechtenstein", "--index", self.index_file, "--no-search")
+        self.assertIn("need search files", str(code))
+        code, _ = self.packs("--regions", "liechtenstein", "--index", self.index_file, overture_dups=False)
+        self.assertIn("need --overture-dups", str(code))
+        self.plan("--regions", "liechtenstein")
+        (self.root / "plan" / "inputs.json").write_bytes((self.inputs / "inputs.json").read_bytes())
+        # Missing plan/overture.json when --plan is given and Overture is enabled
+        code, _ = self.packs("--regions", "liechtenstein", "--index", self.root / "plan" / "index-v1.json")
+        self.assertIn("could not read the plan's Overture info", str(code))
+        self.write_plan_overture()
+        self.overture_dups.write_text(self.overture_dups.read_text() + " ", encoding="utf-8")
+        code, _ = self.packs("--regions", "liechtenstein", "--index", self.root / "plan" / "index-v1.json")
+        self.assertIn("not the one the plan names", str(code))
+        self.assertEqual(self.extract_downloads, [])
 
     def test_the_versatiles_builder_is_still_there_behind_its_flag(self):
         plan = self.build("--jobs", "2", builder="versatiles")
         self.assertTrue(plan["tag"].endswith("-europe-versatiles"))
         self.assertEqual(plan["builder"], "versatiles")
+        self.assertFalse(plan["overture"])
+        self.assertEqual(self.outputs()["overture"], "false")
         self.assertEqual(len(Hub.uploads), 8)
         self.assertEqual(self.extract_downloads, [], "no extract is downloaded")
         self.assertEqual(self.searched, [], "so there is no search file")
+        self.assertEqual(self.overtured, [], "so there is no overture file")
         code, printed = self.finish("--upload")
         self.assertEqual(code, 0, printed)
         document = json.loads((self.root / "out" / "regions.unsigned.json").read_text())
@@ -803,6 +962,12 @@ class ScriptsTest(unittest.TestCase):
         self.assertIn("water_polygons.parquet is not the one the plan names", str(code))
         self.assertEqual(self.extract_downloads, ["liechtenstein"])
         self.assertTrue(plan["test"])
+
+    def test_overture_can_build_without_plan_discovering_release(self):
+        code, printed = self.packs("--regions", "liechtenstein", "--index", self.index_file)
+        self.assertEqual(code, 0, printed)
+        self.assertEqual(self.overtured, ["liechtenstein"])
+        self.assertTrue((self.root / "out" / "liechtenstein.overture.db").exists())
 
 
 if __name__ == "__main__":

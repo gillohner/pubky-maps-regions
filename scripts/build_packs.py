@@ -6,16 +6,21 @@ from Geofabrik and check it against Geofabrik's MD5 sum, build the tiles that to
 with Planetiler (OpenMapTiles schema, zoom 0 to 14), check the pack (PMTiles 3, gzip, zooms, under
 2 GiB) and hash it. Planetiler's other inputs come from --inputs (fetch_inputs.py). Then the
 region's search file (its named places, addresses and place details; docs/search.md) is built from
-the same extract with pyosmium (requirements-search.txt), checked and hashed. --no-search leaves
-it out, for a local build without pyosmium.
+the same extract with pyosmium (requirements-search.txt), checked and hashed, followed by its
+Overture Maps places file (<region>.overture.db; docs/overture.md) built with DuckDB 2.0.1 against
+the search file and release-wide duplicate links (--overture-dups). --no-search leaves out the
+search file (and needs --no-overture); --no-overture leaves out Overture places.
 
 With the versatiles builder (the fallback), for each region and each tile set (the map, zoom 0 to
 14; land cover, zoom 0 to 10): read the polygon's bounding box out of VersaTiles' planet file, keep
 the tiles that touch the polygon, check and hash the file.
 
-Usage: build_packs.py --regions id,id --out <dir> [--builder planetiler|versatiles] [--no-search]
-                      [--inputs <dir> [--plan <dir>]] [--index index-v1.json] [--work <dir>]
-                      [--facts <file>] [--upload --tag <tag> [--test] [--resume] [--repo owner/name]]
+Usage: build_packs.py --regions id,id --out <dir> [--builder planetiler|versatiles]
+                      [--no-search] [--no-overture]
+                      [--inputs <dir> [--plan <dir>]] [--overture-dups <file.json>]
+                      [--overture-mirror aws|azure] [--overture-memory <size>]
+                      [--index index-v1.json] [--work <dir>] [--facts <file>]
+                      [--upload --tag <tag> [--test] [--resume] [--repo owner/name]]
 
 Without --index, the repository's copy of Geofabrik's index is read. With --plan, the inputs are
 checked against the plan's inputs.json first. Without --upload, the packs stay in --out. With
@@ -50,7 +55,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from regionpacks import builders, cut, geofabrik, github, planetiler, release, search, tools  # noqa: E402
+from regionpacks import builders, cut, geofabrik, github, overture, planetiler, release, search, tools  # noqa: E402
 
 # Regions in a row whose extract could not be downloaded before the rest are not tried.
 UNREACHABLE_AFTER = 2
@@ -77,8 +82,8 @@ def kept(facts_file: Path, builder: str, assets: list[dict]) -> tuple[dict, dict
 
 
 def build_planetiler(region, tool: Path, inputs: Path, out: Path, work: Path,
-                     with_search: bool = True) -> tuple[dict, dict]:
-    """A region's tiles and, from the same extract, its search file."""
+                     with_search: bool = True, overture_options: tuple | None = None) -> tuple[dict, dict]:
+    """A region's tiles and, from the same extract, its search and Overture places files."""
     if region.pbf_url is None:
         raise cut.PackError(f"Geofabrik's index names no extract of {region.id}")
     extract = work / f"{cut.file_stem(region.id)}.osm.pbf"
@@ -90,6 +95,13 @@ def build_planetiler(region, tool: Path, inputs: Path, out: Path, work: Path,
                                                                        work / "build")}
         if with_search:
             packs[search.NAME] = search.build(extract, region.id, out)
+        if overture_options is not None:
+            duckdb_bin, parts, ov_release, dup_websites, dup_points, mirror, memory_limit = overture_options
+            packs[overture.NAME] = overture.build(
+                region, out / packs[search.NAME]["name"], out, duckdb_bin, parts, ov_release,
+                duplicate_websites=dup_websites, duplicate_points=dup_points, mirror=mirror,
+                memory_limit=memory_limit, temp_dir=work / "duckdb-tmp",
+            )
     finally:
         extract.unlink(missing_ok=True)
     return packs, fetched
@@ -99,6 +111,8 @@ def described(name: str, pack: dict) -> str:
     """One file of a region for the log: its size, what it holds and how long it took."""
     if pack["kind"] == search.KIND:
         holds = f"{pack['places']} places, {pack['addresses']} addresses, {pack['details']} with details"
+    elif pack["kind"] == overture.KIND:
+        holds = f"{pack['places']} places, {pack['matched']} matched OSM, {pack['details']} with details"
     else:
         holds = f"{pack['tiles']} tiles"
     return f"{name} {pack['size'] / 1e6:.1f} MB ({holds}, {pack['seconds']:.0f} s)"
@@ -116,8 +130,13 @@ def main() -> None:
     parser.add_argument("--out", required=True)
     parser.add_argument("--builder", default=builders.DEFAULT, choices=sorted(builders.OUTPUTS))
     parser.add_argument("--no-search", action="store_true", help="build no search files (they need pyosmium)")
+    parser.add_argument("--no-overture", action="store_true", help="build no Overture Maps places files")
     parser.add_argument("--inputs", help="Planetiler's inputs (fetch_inputs.py)")
-    parser.add_argument("--plan", help="the plan's folder: its inputs.json is what --inputs must hold")
+    parser.add_argument("--plan", help="the plan's folder: its inputs.json and overture.json are checked")
+    parser.add_argument("--overture-dups", help="release-wide duplicate links JSON (build_overture.py --write-duplicates)")
+    parser.add_argument("--overture-mirror", default="aws", choices=("aws", "azure"), help="Overture STAC mirror")
+    parser.add_argument("--overture-memory", default=overture.DEFAULT_DUCKDB_MEMORY,
+                        help=f"DuckDB memory limit for Overture builds (default: {overture.DEFAULT_DUCKDB_MEMORY})")
     parser.add_argument("--index")
     parser.add_argument("--work", default="work")
     parser.add_argument("--facts")
@@ -136,12 +155,34 @@ def main() -> None:
     try:
         index = geofabrik.Index.read(Path(args.index) if args.index else geofabrik.SNAPSHOT)
         regions = [index.get(region_id) for region_id in dict.fromkeys(ids)]
+        overture_options = None
         if args.builder == "planetiler":
             if not args.inputs:
                 sys.exit("build_packs: the planetiler builder needs --inputs (fetch_inputs.py --out <dir>)")
             inputs = Path(args.inputs)
             planetiler.check_inputs(inputs, planetiler.read_inputs(Path(args.plan) if args.plan else inputs))
             tool = tools.tool("planetiler", work / "tools")
+            if not args.no_overture:
+                if args.no_search:
+                    sys.exit("build_packs: Overture places files need search files (pass --no-overture with --no-search)")
+                if not args.overture_dups:
+                    sys.exit("build_packs: Overture places files need --overture-dups (or pass --no-overture)")
+                overture_memory = overture._checked_memory_limit(args.overture_memory)
+                duckdb_bin = tools.tool("duckdb", work / "tools")
+                if args.plan:
+                    overture_plan = overture.read_plan_info(Path(args.plan))
+                    ov_release, dup_websites, dup_points = overture.check_duplicates_file(
+                        Path(args.overture_dups), overture_plan,
+                    )
+                    ov_parts = overture_plan["parts"]
+                    ov_mirror = overture_plan["mirror"]
+                else:
+                    ov_release, dup_websites, dup_points = overture.read_duplicates_file(Path(args.overture_dups))
+                    discovered_release, ov_parts = overture.discover_release(ov_release)
+                    if discovered_release != ov_release:
+                        raise cut.PackError(f"discovered Overture release {discovered_release!r}, expected {ov_release!r}")
+                    ov_mirror = args.overture_mirror
+                overture_options = (duckdb_bin, ov_parts, ov_release, dup_websites, dup_points, ov_mirror, overture_memory)
         else:
             versatiles = tools.tool("versatiles", work / "tools")
             pmtiles_tool = tools.tool("pmtiles", work / "tools")
@@ -188,7 +229,8 @@ def main() -> None:
         try:
             if args.builder == "planetiler":
                 packs, extracts[region.id] = build_planetiler(region, tool, inputs, out, work,
-                                                              with_search=not args.no_search)
+                                                              with_search=not args.no_search,
+                                                              overture_options=overture_options)
             else:
                 packs = build_versatiles(region, versatiles, pmtiles_tool, out, work, args.planet)
             unreachable = 0

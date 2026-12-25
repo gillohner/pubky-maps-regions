@@ -6,8 +6,8 @@ build then uses it), picks the regions, splits them over the jobs and writes the
 workflow it also writes the job matrix to $GITHUB_OUTPUT.
 
 Usage: plan_build.py --out <dir> [--root europe] [--regions id,id] [--tag <tag>] [--jobs 16]
-                     [--builder planetiler|versatiles] [--repo owner/name] [--skip-if-current]
-                     [--work <dir>]
+                     [--builder planetiler|versatiles] [--no-overture] [--repo owner/name]
+                     [--skip-if-current] [--work <dir>]
 
 --regions       build only these regions (a test build); the tag then ends in "-test" by default
 --tag           the release's tag; by default <today>-<root> (with the versatiles builder
@@ -81,6 +81,7 @@ def main() -> None:
     parser.add_argument("--jobs", type=int, default=16)
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--builder", default=builders.DEFAULT, choices=sorted(builders.OUTPUTS))
+    parser.add_argument("--no-overture", action="store_true", help="plan no Overture Maps places files")
     parser.add_argument("--skip-if-current", action="store_true")
     parser.add_argument("--work", default="work")
     parser.add_argument("--planet", default=cut.PLANET_BASE, help="where the planet files are")
@@ -128,11 +129,13 @@ def main() -> None:
                 weights = plan.extract_weights(packs, sizes)
                 weighed_by = f"the extract sizes of release {newest[0]}"
     chunks = plan.chunks(packs, args.jobs, weights)
+    with_overture = build and args.builder == "planetiler" and not args.no_overture
     document = {
         "root": root,
         "tag": tag,
         "test": only is not None,
         "builder": args.builder,
+        "overture": with_overture,
         "index_date": info["fetched"],
         "regions": [region.id for region in listed],
         "packs": [region.id for region in packs],
@@ -146,6 +149,7 @@ def main() -> None:
             output.write(f"build={'true' if build else 'false'}\n")
             output.write(f"test={'true' if only is not None else 'false'}\n")
             output.write(f"builder={args.builder}\n")
+            output.write(f"overture={'true' if with_overture else 'false'}\n")
             output.write(f"matrix={json.dumps(matrix, separators=(',', ':'))}\n")
     if not build:
         print(f"plan_build: nothing to build: {reason}")

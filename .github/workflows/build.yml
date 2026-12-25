@@ -8,9 +8,10 @@ name: build
 #           (scripts/fetch_inputs.py)
 #   packs   one job per list of regions, one region after the other (scripts/build_packs.py):
 #           planetiler (default): the region's OpenStreetMap extract from Geofabrik, built into
-#           OpenMapTiles tiles and, with pyosmium, into the region's search file; versatiles
-#           (fallback): two packs cut from VersaTiles' planet files, and no search file. Each
-#           file is checked, uploaded and deleted before the next region.
+#           OpenMapTiles tiles, with pyosmium into the region's search file, and with DuckDB into
+#           the region's Overture places file; versatiles (fallback): two packs cut from VersaTiles'
+#           planet files, and no search or Overture file. Each file is checked, uploaded and deleted
+#           before the next region.
 #   finish  the world pack (VersaTiles, zoom 0 to 6), the boundaries file and regions.unsigned.json,
 #           compared with the release's files before it is uploaded (scripts/build_finish.py);
 #           then a signing rehearsal with a key made for this run only
@@ -71,7 +72,7 @@ jobs:
     name: build one region with each builder (no release)
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -82,17 +83,21 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet --no-deps --require-hashes -r requirements-search.txt
-      - name: Liechtenstein with Planetiler and its search file, the world pack and the boundaries, and the manifest
+      - name: Liechtenstein with Planetiler, its search file and its Overture places file, the world pack and the boundaries, and the manifest
         run: |
-          work="$RUNNER_TEMP/work" out="$RUNNER_TEMP/planetiler" inputs="$RUNNER_TEMP/inputs"
+          work="$RUNNER_TEMP/work" out="$RUNNER_TEMP/planetiler" inputs="$RUNNER_TEMP/inputs" ov="$RUNNER_TEMP/overture"
           python3 -I scripts/plan_build.py --out plan --work "$work" --regions liechtenstein
           python3 -I scripts/fetch_inputs.py --out "$inputs"
           cp "$inputs/inputs.json" plan/
+          python3 -I scripts/build_overture.py --write-duplicates "$ov/overture-dups.json" \
+            --plan-info "$ov/overture.json" --work "$work"
+          cp "$ov/overture.json" plan/
           "$RUNNER_TEMP/venv/bin/python" -I scripts/build_packs.py --regions liechtenstein --index plan/index-v1.json \
-            --out "$out" --work "$work" --inputs "$inputs" --plan plan
+            --out "$out" --work "$work" --inputs "$inputs" --overture-dups "$ov/overture-dups.json" --plan plan
           python3 -I scripts/build_finish.py --plan plan --facts "$out/packs.json" --out "$out" --work "$work"
           python3 -I scripts/verify_manifest.py "$out/regions.unsigned.json" --unsigned --files "$out" --all-files
           grep -q '"search":{"url":"[^"]*/liechtenstein.search.db"' "$out/regions.unsigned.json"
+          grep -q '"overture":{"url":"[^"]*/liechtenstein.overture.db"' "$out/regions.unsigned.json"
       - name: Liechtenstein with the VersaTiles cut (the fallback)
         run: |
           work="$RUNNER_TEMP/work" out="$RUNNER_TEMP/versatiles"
@@ -108,7 +113,7 @@ jobs:
       github.event_name != 'pull_request'
       && (github.event_name != 'schedule' || github.repository == 'gillohner/pubky-maps-regions')
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     permissions:
       contents: write # opens the pre-release
     outputs:
@@ -116,6 +121,7 @@ jobs:
       build: ${{ steps.plan.outputs.build }}
       test: ${{ steps.plan.outputs.test }}
       builder: ${{ steps.plan.outputs.builder }}
+      overture: ${{ steps.plan.outputs.overture }}
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -152,6 +158,30 @@ jobs:
         with:
           path: ${{ runner.temp }}/inputs
           key: planetiler-inputs-${{ github.run_id }}
+      # Overture release-wide duplicate links, once per run: every packs job restores them from this cache.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.plan.outputs.build == 'true' && steps.plan.outputs.overture == 'true'
+        id: overture
+        with:
+          path: ${{ runner.temp }}/overture
+          key: overture-dups-${{ github.run_id }}
+      - name: scan Overture Maps release-wide duplicate links
+        if: >-
+          steps.plan.outputs.build == 'true' && steps.plan.outputs.overture == 'true'
+          && steps.overture.outputs.cache-hit != 'true'
+        run: |
+          python3 -I scripts/build_overture.py --write-duplicates "$RUNNER_TEMP/overture/overture-dups.json" \
+            --plan-info "$RUNNER_TEMP/overture/overture.json" --work "$RUNNER_TEMP/work"
+      - name: add Overture plan info to plan
+        if: steps.plan.outputs.build == 'true' && steps.plan.outputs.overture == 'true'
+        run: cp "$RUNNER_TEMP/overture/overture.json" plan/
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: >-
+          steps.plan.outputs.build == 'true' && steps.plan.outputs.overture == 'true'
+          && steps.overture.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/overture
+          key: overture-dups-${{ github.run_id }}
       - name: compare the repository's copy of Geofabrik's index with the live one
         # Only a notice: the build uses the copy. Some runners cannot reach that server at all.
         if: steps.plan.outputs.build == 'true'
@@ -203,6 +233,12 @@ jobs:
           path: ${{ runner.temp }}/inputs
           key: planetiler-inputs-${{ github.run_id }}
           fail-on-cache-miss: true
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: needs.plan.outputs.overture == 'true'
+        with:
+          path: ${{ runner.temp }}/overture
+          key: overture-dups-${{ github.run_id }}
+          fail-on-cache-miss: true
       # What an earlier attempt of this job finished: a job run again builds only the rest.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -220,6 +256,7 @@ jobs:
           TAG: ${{ needs.plan.outputs.tag }}
           TEST: ${{ needs.plan.outputs.test }}
           BUILDER: ${{ needs.plan.outputs.builder }}
+          OVERTURE: ${{ needs.plan.outputs.overture }}
           REGIONS: ${{ matrix.regions }}
           CHUNK: ${{ matrix.chunk }}
         run: |
@@ -230,6 +267,11 @@ jobs:
           python=python3
           if [ "$BUILDER" = planetiler ]; then
             args+=(--inputs "$RUNNER_TEMP/inputs" --plan plan)
+            if [ "$OVERTURE" = true ]; then
+              args+=(--overture-dups "$RUNNER_TEMP/overture/overture-dups.json")
+            else
+              args+=(--no-overture)
+            fi
             python="$RUNNER_TEMP/venv/bin/python"
           fi
           if [ "$TEST" = true ]; then args+=(--test); fi

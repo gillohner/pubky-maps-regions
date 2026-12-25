@@ -87,12 +87,15 @@ Coordinates are whole numbers of `1e-7` degrees. Words are cut with the same `no
 ## Build one yourself
 
 `scripts/build_overture.py` builds `<region>.overture.db` using the pinned DuckDB 2.0.1 binary
-(downloaded automatically into `work/tools` on Linux x86-64, or pointed to with `DUCKDB`).
-DuckDB defaults to `--memory-limit 8GB` and spills temporary data into `work/duckdb-tmp` so the
-whole-release scan fits inside a 16 GB runner:
+(downloaded automatically into `work/tools` on Linux x86-64, or pointed to with `DUCKDB`), and
+`scripts/build_packs.py` invokes it after `<region>.search.db` unless `--no-overture` is passed.
+Passing `--plan-info <overture.json>` with `--write-duplicates` records the Overture release, STAC
+parts and duplicate-file digest for `packs` jobs in `build.yml`. DuckDB defaults to
+`--memory-limit 8GB` and spills temporary data into `work/duckdb-tmp` so the whole-release scan
+fits inside a 16 GB runner:
 
 ```sh
-python3 scripts/build_overture.py --write-duplicates work/overture-dups.json
+python3 scripts/build_overture.py --write-duplicates work/overture-dups.json --plan-info work/overture.json
 python3 scripts/build_overture.py --region liechtenstein --search out/liechtenstein.search.db \
   --duplicates work/overture-dups.json --out out
 ```

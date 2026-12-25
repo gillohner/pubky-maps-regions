@@ -120,6 +120,56 @@ class WorkflowRulesTest(unittest.TestCase):
         from regionpacks import search
         self.assertIn(f"osmium=={search.PYOSMIUM} ", pins)
 
+    def test_step_keys_align_in_every_workflow(self):
+        """Checks stdlib-only that every workflow step's mapping keys align two spaces inside `- ...`."""
+        for path in WORKFLOWS:
+            step_indent = None
+            in_block = False
+            block_indent = 0
+            for lineno, line in enumerate(path.read_text().splitlines(), start=1):
+                if not line.strip() or line.lstrip().startswith("#"):
+                    continue
+                indent = len(line) - len(line.lstrip(" "))
+                if in_block:
+                    if indent > block_indent:
+                        continue
+                    in_block = False
+                if re.match(r"^\s*- (name|uses|id|if|run):", line):
+                    step_indent = indent
+                    if line.rstrip().endswith(("|", ">", "|-", ">-")):
+                        in_block, block_indent = True, indent + 2
+                    continue
+                if step_indent is not None:
+                    if indent < step_indent:
+                        step_indent = None
+                        continue
+                    if indent == step_indent:
+                        self.fail(f"{path.name}:{lineno}: misaligned step key at step indent: {line}")
+                    if indent == step_indent + 2:
+                        self.assertRegex(
+                            line.lstrip(" "),
+                            r"^(name|uses|id|if|env|with|run|shell|working-directory|timeout-minutes|continue-on-error):",
+                            f"{path.name}:{lineno}: unexpected step key indentation: {line}",
+                        )
+                        if line.rstrip().endswith(("|", ">", "|-", ">-")):
+                            in_block, block_indent = True, indent
+
+    def test_overture_duplicates_are_scanned_once_and_shared_through_the_runs_cache(self):
+        build = BY_NAME["build"]
+        keys = [key for key in re.findall(r"(?<!-)key: (.+)", build) if key.startswith("overture-dups")]
+        self.assertEqual(keys, ["overture-dups-${{ github.run_id }}"] * 3)
+        self.assertEqual(build.count("scripts/build_overture.py --write-duplicates"), 2,
+                         "once in plan and once in rehearsal")
+        jobs = dict(re.findall(r"(?m)^  (\w+):\n((?:    .*\n|\n)+)", build.split("\njobs:\n", 1)[1]))
+        self.assertIn("overture: ${{ steps.plan.outputs.overture }}", jobs["plan"])
+        self.assertIn('cp "$RUNNER_TEMP/overture/overture.json" plan/', jobs["plan"])
+        self.assertIn("liechtenstein.overture.db", jobs["rehearsal"])
+        self.assertIn("--overture-dups", jobs["rehearsal"])
+        self.assertNotIn("build_overture.py --write-duplicates", jobs["packs"])
+        self.assertIn("fail-on-cache-miss: true", jobs["packs"])
+        self.assertIn("--overture-dups", jobs["packs"])
+        self.assertIn("OVERTURE: ${{ needs.plan.outputs.overture }}", jobs["packs"])
+
     def test_runners_are_pinned(self):
         for path in WORKFLOWS:
             self.assertEqual(set(re.findall(r"runs-on:\s*(\S+)", path.read_text())), {"ubuntu-24.04"}, path.name)

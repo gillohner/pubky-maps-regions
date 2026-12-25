@@ -14,7 +14,7 @@ the app see the build.
 | Made from | the region's OpenStreetMap extract from Geofabrik, downloaded once | VersaTiles' planet files, read over HTTP range requests |
 | Built with | [Planetiler](https://github.com/onthegomap/planetiler) 0.11.2 | `versatiles convert` and `pmtiles extract` |
 | Schema | OpenMapTiles, as the app's online map | Shortbread |
-| Files per region | `<region>.openmaptiles.pmtiles` (zoom 0 to 14) and `<region>.search.db` ([the search file](search.md)) | `<region>.osm-vector.pmtiles` (0 to 14) and `<region>.landcover-vector.pmtiles` (0 to 10) |
+| Files per region | `<region>.openmaptiles.pmtiles` (zoom 0 to 14), `<region>.search.db` ([the search file](search.md)) and `<region>.overture.db` ([the Overture places file](overture.md)) | `<region>.osm-vector.pmtiles` (0 to 14) and `<region>.landcover-vector.pmtiles` (0 to 10) |
 | Data | Geofabrik's extract of the day, so every build is new | the planet files' build, rebuilt a few times a year |
 | Release tag | `<date>-<continent>` | `<date>-<continent>-versatiles` |
 
@@ -54,28 +54,35 @@ The workflow [`build.yml`](../.github/workflows/build.yml) has three kinds of jo
      (791 MB) and the lake centerlines (68 MB). The last two are rebuilt by their publishers, so the
      plan records the SHA-256 of what it downloaded (`inputs.json`), and the manifest names them.
      The inputs go into this run's cache, which every packs job restores.
+   - With Overture places enabled (the default for `planetiler`), discovers the latest Overture Maps
+     `places/place` release once and runs `scripts/build_overture.py --write-duplicates` to write the
+     release-wide duplicate websites and `geo:` points (`overture-dups.json`, saved in the run's
+     cache) and `plan/overture.json` (the release tag, STAC parts and duplicate-file digest).
 2. **packs**, one job per list, eight at a time (`scripts/build_packs.py`). Each job first checks
    the release as `plan` did, since a job run again later can find it published in the meantime,
-   and checks Planetiler's inputs against the plan. Then, for each region:
+   and checks Planetiler's inputs and Overture's duplicates file against the plan. Then, for each region:
    1. With Planetiler: the region's extract is downloaded from Geofabrik and compared with
       Geofabrik's MD5 sum (read once more if the sum is of the next day's extract). Planetiler then
       builds the tiles that touch the region's polygon, offline. Then
       [pyosmium](https://osmcode.org/pyosmium/) reads the same extract once more for the region's
-      [search file](search.md), and the extract is deleted.
+      [search file](search.md), DuckDB 2.0.1 builds `<region>.overture.db` from the Overture parts
+      overlapping the region's box against `<region>.search.db` and `overture-dups.json`, and the
+      extract is deleted.
       With VersaTiles, for each of the two tile sets: `versatiles convert --bbox … --compress gzip`
       reads the bounding box of the region's polygon out of the planet file, and
       `pmtiles extract --region` keeps the tiles that touch the polygon.
    2. The pack is checked: PMTiles 3, gzip tiles and directories, vector tiles, zoom 0 to 14
       (land cover: 0 to 10), at least one tile, and **under 2 GiB**, the limit for a release file.
-      A pack that fails a check fails its region loudly and is not uploaded. The search file is
-      checked too: an SQLite database of the format's application id and version, not in
-      write-ahead mode, for this region, with the time of its data, as many places, addresses and
-      details as it says, at least one place, and under 2 GiB. A region whose search file fails is
-      not uploaded at all: a region is its map and its search file. Any failure of the search
-      build (a damaged extract, a full disk) is that region's alone.
+      A pack that fails a check fails its region loudly and is not uploaded. The search file and
+      Overture places file are checked too: SQLite databases of their format's application id and
+      version, not in write-ahead mode, for this region, matching their row counts, and under 2 GiB.
+      A region whose search or Overture file fails is not uploaded at all: a region is all of its
+      files. Any failure of the search or Overture build (a damaged extract, a missing GeoParquet
+      read, a full disk) is that region's alone.
    3. Each file is hashed, uploaded and deleted, so a runner's disk holds one region at a time.
-      When a region's second file cannot be uploaded, its first is deleted from the release again.
-      GitHub answers an upload with the size and SHA-256 it stored; both must match the local file.
+      When a later file of a region cannot be uploaded, the files uploaded before it are deleted from
+      the release again. GitHub answers an upload with the size and SHA-256 it stored; both must
+      match the local file.
 3. **finish** (`scripts/build_finish.py`)
    - Checks the release as `plan` did, then cuts the world pack (zoom 0 to 6) and writes the
      boundaries file.
@@ -249,21 +256,22 @@ To make everything a release holds for a few regions, without uploading anything
 ```sh
 python3 scripts/plan_build.py --out plan --regions liechtenstein,monaco --repo gillohner/pubky-maps-regions
 python3 scripts/fetch_inputs.py --out inputs && cp inputs/inputs.json plan/
-python3 scripts/build_packs.py --regions liechtenstein,monaco --index plan/index-v1.json --inputs inputs --plan plan --out out
+python3 scripts/build_overture.py --write-duplicates overture/overture-dups.json --plan-info overture/overture.json --work work && cp overture/overture.json plan/
+python3 scripts/build_packs.py --regions liechtenstein,monaco --index plan/index-v1.json --inputs inputs --overture-dups overture/overture-dups.json --plan plan --out out
 python3 scripts/build_finish.py --plan plan --facts out/packs.json --out out --repo gillohner/pubky-maps-regions
 python3 scripts/verify_manifest.py out/regions.unsigned.json --unsigned --files out --all-files
 ```
 
 With `--builder versatiles` on `plan_build.py` and `build_packs.py`, leave out `fetch_inputs.py`,
-`--inputs` and `--plan`.
+`build_overture.py`, `--inputs`, `--overture-dups` and `--plan`.
 
 Run `build_packs.py` with a Python that has pyosmium (see
-[Build one yourself](search.md#build-one-yourself)), or with `--no-search` for a manifest without
-search files.
+[Build one yourself](search.md#build-one-yourself)), or pass `--no-overture` to build only the map
+and search files, or `--no-search --no-overture` for a manifest of map packs alone.
 
-`out/` then holds the packs, the search files, the world pack, the boundaries file and
-`regions.unsigned.json`. The manifest's addresses are those the files would have in the plan's
-release.
+`out/` then holds the packs, the search files, the Overture places files, the world pack, the
+boundaries file and `regions.unsigned.json`. The manifest's addresses are those the files would
+have in the plan's release.
 
 ## Tests
 
@@ -281,9 +289,10 @@ them on every pull request, with the pinned pyosmium, and fails when one was ski
 
 A pull request that changes the pipeline (`scripts/`, `data/`, `build.yml`, `requirements-ci.txt`
 or `requirements-search.txt`) also runs `build.yml`'s job `rehearsal`: it builds Liechtenstein with
-each builder from the real sources with the pinned tools (Planetiler and the search file from
-Geofabrik's extract, and the VersaTiles cut), cuts the world pack, writes the boundaries and both
-manifests, and checks the files against them. It uploads nothing and its token can only read.
+each builder from the real sources with the pinned tools (Planetiler, the search file and the
+Overture places file from Geofabrik's extract and Overture's release, and the VersaTiles cut), cuts
+the world pack, writes the boundaries and both manifests, and checks the files against them. It
+uploads nothing and its token can only read.
 
 ## Change a pinned tool
 
