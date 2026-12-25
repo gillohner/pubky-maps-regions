@@ -50,7 +50,9 @@ OSM_GRID_DEGREES = 0.003
 MAX_PHONE = 100
 MAX_EMAIL = 200
 MAX_URI = 500
+DEFAULT_DUCKDB_MEMORY = "8GB"
 DUCKDB_TIMEOUT_SECONDS = 3600
+_MEMORY_LIMIT = re.compile(r"\d+(?:\.\d+)?\s*(?:[KMGT]i?B|B)", re.IGNORECASE)
 
 # Tracking query parameters stripped from websites and ignored when checking release-wide uniqueness.
 TRACKING_PARAMS = frozenset((
@@ -145,10 +147,12 @@ def normalize_website(url: str | None) -> str | None:
 
     Keeps `http`/`https` scheme, `www.`, path and non-tracking query parameters as Overture gives
     them; lowercases the host and drops the fragment and tracking parameters. Returns None for empty,
-    non-HTTP(S) or invalid URLs.
+    non-HTTP(S), over-long (> MAX_URI) or invalid URLs.
     """
-    cleaned = search.clean(url, MAX_URI)
-    if not cleaned:
+    if not isinstance(url, str):
+        return None
+    cleaned = search.clean(url, limit=max(len(url), MAX_URI) + 1)
+    if not cleaned or len(cleaned) > MAX_URI:
         return None
     try:
         parsed = urllib.parse.urlsplit(cleaned)
@@ -168,7 +172,8 @@ def normalize_website(url: str | None) -> str | None:
         return None
     netloc = _format_netloc(host, port)
     query = "&".join(part for part in parsed.query.split("&") if part and not _is_tracking_param(part)) if parsed.query else ""
-    return urllib.parse.urlunsplit((scheme, netloc, parsed.path, query, ""))
+    result = urllib.parse.urlunsplit((scheme, netloc, parsed.path, query, ""))
+    return result if len(result) <= MAX_URI else None
 
 
 def fold_website(normalized_url: str) -> str:
@@ -209,9 +214,11 @@ def primary_website(websites) -> str | None:
 
 
 def choose_uri(websites, lat: float, lon: float,
-               duplicate_websites: frozenset[str] = frozenset(),
-               duplicate_points: frozenset[str] = frozenset()) -> str | None:
+               duplicate_websites: frozenset[str],
+               duplicate_points: frozenset[str]) -> str | None:
     """The `place.uri` Pubky target for an Overture place across the whole release."""
+    if duplicate_websites is None or duplicate_points is None:
+        raise ValueError("duplicate_websites and duplicate_points are required")
     site = primary_website(websites)
     if site is not None and fold_website(site) not in duplicate_websites:
         return site
@@ -293,12 +300,30 @@ def _duckdb_version(duckdb_bin: Path) -> str:
     return PINNED["duckdb"]["version"]
 
 
-def _run_duckdb_jsonl(duckdb_bin: Path, select_sql: str, out_path: Path) -> None:
-    sql = f"COPY ({select_sql}) TO {_sql_str(str(out_path))} (FORMAT JSON);"
-    try:
-        tools.run([str(duckdb_bin), "-c", sql], timeout=DUCKDB_TIMEOUT_SECONDS)
-    except ToolError as error:
-        raise PackError(f"duckdb failed: {error}") from error
+def _checked_memory_limit(memory_limit: str) -> str:
+    cleaned = memory_limit.strip()
+    if not _MEMORY_LIMIT.fullmatch(cleaned):
+        raise ValueError(f"invalid DuckDB memory limit: {memory_limit!r}")
+    return cleaned
+
+
+def _run_duckdb_jsonl(duckdb_bin: Path, select_sql: str, out_path: Path,
+                      memory_limit: str = DEFAULT_DUCKDB_MEMORY,
+                      temp_dir: Path | None = None) -> None:
+    limit = _checked_memory_limit(memory_limit)
+    spill_parent = Path(temp_dir) if temp_dir is not None else out_path.parent
+    spill_parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=spill_parent, prefix="duckdb-") as spill_dir:
+        sql = (
+            f"SET memory_limit = {_sql_str(limit)}; "
+            f"SET temp_directory = {_sql_str(spill_dir)}; "
+            "SET preserve_insertion_order = false; "
+            f"COPY ({select_sql}) TO {_sql_str(str(out_path))} (FORMAT JSON);"
+        )
+        try:
+            tools.run([str(duckdb_bin), "-c", sql], timeout=DUCKDB_TIMEOUT_SECONDS)
+        except ToolError as error:
+            raise PackError(f"duckdb failed: {error}") from error
 
 
 def _part_mirrors(parts: list[dict] | list[str], mirror: str = "aws") -> list[list[str]]:
@@ -318,13 +343,16 @@ def _part_mirrors(parts: list[dict] | list[str], mirror: str = "aws") -> list[li
 
 
 def _run_with_mirrors(duckdb_bin: Path, parts: list[dict] | list[str], mirror: str,
-                      build_sql, out_path: Path) -> None:
+                      build_sql, out_path: Path,
+                      memory_limit: str = DEFAULT_DUCKDB_MEMORY,
+                      temp_dir: Path | None = None) -> None:
     variants = _part_mirrors(parts, mirror)
     last_error: PackError | None = None
     for sources in variants:
         out_path.unlink(missing_ok=True)
         try:
-            _run_duckdb_jsonl(duckdb_bin, build_sql(sources), out_path)
+            _run_duckdb_jsonl(duckdb_bin, build_sql(sources), out_path,
+                              memory_limit=memory_limit, temp_dir=temp_dir)
             return
         except PackError as error:
             last_error = error
@@ -333,7 +361,9 @@ def _run_with_mirrors(duckdb_bin: Path, parts: list[dict] | list[str], mirror: s
 
 
 def scan_release_duplicates(duckdb_bin: Path, parts: list[dict] | list[str],
-                            mirror: str = "aws") -> tuple[frozenset[str], frozenset[str]]:
+                            mirror: str = "aws",
+                            memory_limit: str = DEFAULT_DUCKDB_MEMORY,
+                            temp_dir: Path | None = None) -> tuple[frozenset[str], frozenset[str]]:
     """Finds folded websites and rounded `geo:` points shared by 2+ open `>= 0.80` places in the release."""
     if not parts:
         return frozenset(), frozenset()
@@ -355,10 +385,25 @@ def scan_release_duplicates(duckdb_bin: Path, parts: list[dict] | list[str],
                 "TRY_CAST(regexp_extract(wkt, '^POINT \\(([^ ]+) ([^ )]+)\\)$', 2) AS DOUBLE) AS lat, "
                 "TRY_CAST(regexp_extract(wkt, '^POINT \\(([^ ]+) ([^ )]+)\\)$', 1) AS DOUBLE) AS lon "
                 "FROM pts WHERE regexp_matches(wkt, '^POINT \\([^ ]+ [^ )]+\\)$')"
+                "), raw AS MATERIALIZED ("
+                "SELECT lat, lon, COUNT(*) AS cnt "
+                "FROM coords WHERE lat IS NOT NULL AND lon IS NOT NULL AND isfinite(lat) AND isfinite(lon) "
+                "GROUP BY lat, lon"
+                "), g00 AS ("
+                "SELECT floor(lat * 50000.0) AS ay, floor(lon * 50000.0) AS ax FROM raw GROUP BY 1, 2 HAVING SUM(cnt) > 1"
+                "), g10 AS ("
+                "SELECT floor(lat * 50000.0 + 0.5) AS ay, floor(lon * 50000.0) AS ax FROM raw GROUP BY 1, 2 HAVING SUM(cnt) > 1"
+                "), g01 AS ("
+                "SELECT floor(lat * 50000.0) AS ay, floor(lon * 50000.0 + 0.5) AS ax FROM raw GROUP BY 1, 2 HAVING SUM(cnt) > 1"
+                "), g11 AS ("
+                "SELECT floor(lat * 50000.0 + 0.5) AS ay, floor(lon * 50000.0 + 0.5) AS ax FROM raw GROUP BY 1, 2 HAVING SUM(cnt) > 1"
                 ") "
-                "SELECT round(lat, 5) + 0.0 AS lat5, round(lon, 5) + 0.0 AS lon5 "
-                "FROM coords WHERE lat IS NOT NULL AND lon IS NOT NULL "
-                "GROUP BY 1, 2 HAVING COUNT(*) > 1"
+                "SELECT r.lat, r.lon, r.cnt FROM raw r "
+                "WHERE r.cnt > 1 "
+                "OR EXISTS (SELECT 1 FROM g00 g WHERE g.ay = floor(r.lat * 50000.0) AND g.ax = floor(r.lon * 50000.0)) "
+                "OR EXISTS (SELECT 1 FROM g10 g WHERE g.ay = floor(r.lat * 50000.0 + 0.5) AND g.ax = floor(r.lon * 50000.0)) "
+                "OR EXISTS (SELECT 1 FROM g01 g WHERE g.ay = floor(r.lat * 50000.0) AND g.ax = floor(r.lon * 50000.0 + 0.5)) "
+                "OR EXISTS (SELECT 1 FROM g11 g WHERE g.ay = floor(r.lat * 50000.0 + 0.5) AND g.ax = floor(r.lon * 50000.0 + 0.5))"
             )
 
         def sites_sql(sources: list[str]) -> str:
@@ -366,7 +411,8 @@ def scan_release_duplicates(duckdb_bin: Path, parts: list[dict] | list[str],
             return (
                 "WITH sites AS ("
                 "SELECT list_filter(websites, "
-                "lambda w: w IS NOT NULL AND regexp_matches(trim(w), '^https?://[^/@\\s]+([/?#]|$)', 'i'))[1] AS site "
+                f"lambda w: w IS NOT NULL AND length(trim(w)) <= {MAX_URI} "
+                "AND regexp_matches(trim(w), '^https?://[^/@\\s]+([/?#]|$)', 'i'))[1] AS site "
                 f"FROM read_parquet({parquets}) "
                 f"WHERE confidence >= {MIN_CONFIDENCE} AND isfinite(confidence) "
                 "AND (operating_status = 'open' OR operating_status IS NULL) "
@@ -388,10 +434,12 @@ def scan_release_duplicates(duckdb_bin: Path, parts: list[dict] | list[str],
                 ") SELECT k.site, k.cnt FROM keyed k JOIN dups d ON k.base = d.base"
             )
 
-        _run_with_mirrors(duckdb_bin, parts, mirror, points_sql, points_file)
-        _run_with_mirrors(duckdb_bin, parts, mirror, sites_sql, sites_file)
+        _run_with_mirrors(duckdb_bin, parts, mirror, points_sql, points_file,
+                          memory_limit=memory_limit, temp_dir=temp_dir)
+        _run_with_mirrors(duckdb_bin, parts, mirror, sites_sql, sites_file,
+                          memory_limit=memory_limit, temp_dir=temp_dir)
 
-        dup_points: set[str] = set()
+        point_counts: dict[str, int] = defaultdict(int)
         if points_file.exists():
             with points_file.open(encoding="utf-8") as handle:
                 for line in handle:
@@ -399,9 +447,13 @@ def scan_release_duplicates(duckdb_bin: Path, parts: list[dict] | list[str],
                     if not line:
                         continue
                     row = json.loads(line)
-                    lat5, lon5 = row.get("lat5"), row.get("lon5")
-                    if isinstance(lat5, (int, float)) and isinstance(lon5, (int, float)):
-                        dup_points.add(geo_uri(float(lat5), float(lon5)))
+                    lat, lon = row.get("lat"), row.get("lon")
+                    cnt = int(row.get("cnt") or 0)
+                    if (isinstance(lat, (int, float)) and not isinstance(lat, bool)
+                            and isinstance(lon, (int, float)) and not isinstance(lon, bool)
+                            and math.isfinite(lat) and math.isfinite(lon) and cnt > 0):
+                        point_counts[geo_uri(float(lat), float(lon))] += cnt
+        dup_points = frozenset(point for point, count in point_counts.items() if count > 1)
 
         folded_counts: dict[str, int] = defaultdict(int)
         if sites_file.exists():
@@ -416,7 +468,7 @@ def scan_release_duplicates(duckdb_bin: Path, parts: list[dict] | list[str],
                     if site is not None and cnt > 0:
                         folded_counts[fold_website(site)] += cnt
         dup_websites = frozenset(key for key, count in folded_counts.items() if count > 1)
-        return dup_websites, frozenset(dup_points)
+        return dup_websites, dup_points
 
 
 def _point_from_wkb(hex_wkb: str | None) -> tuple[float, float] | None:
@@ -439,7 +491,9 @@ def _point_from_wkb(hex_wkb: str | None) -> tuple[float, float] | None:
 
 
 def read_overture(duckdb_bin: Path, parts: list[dict] | list[str], bbox: tuple[float, float, float, float],
-                  geometry: dict | None = None, mirror: str = "aws") -> list[dict]:
+                  geometry: dict | None = None, mirror: str = "aws",
+                  memory_limit: str = DEFAULT_DUCKDB_MEMORY,
+                  temp_dir: Path | None = None) -> list[dict]:
     """Reads open `>= 0.80` Overture places inside `bbox` (and `geometry` when given)."""
     if not parts:
         return []
@@ -464,7 +518,8 @@ def read_overture(duckdb_bin: Path, parts: list[dict] | list[str], bbox: tuple[f
                 "AND (operating_status = 'open' OR operating_status IS NULL)"
             )
 
-        _run_with_mirrors(duckdb_bin, parts, mirror, places_sql, out_path)
+        _run_with_mirrors(duckdb_bin, parts, mirror, places_sql, out_path,
+                          memory_limit=memory_limit, temp_dir=temp_dir)
         places: list[dict] = []
         seen_ids: set[str] = set()
         if out_path.exists():
@@ -792,11 +847,13 @@ def _locality_of(place: dict) -> str | None:
     return " ".join(part for part in parts if part) or None
 
 
-def write(path: Path, region_id: str, release: str, places: list[dict],
-          duckdb_version: str = PINNED["duckdb"]["version"],
-          duplicate_websites: frozenset[str] = frozenset(),
-          duplicate_points: frozenset[str] = frozenset()) -> dict:
+def write(path: Path, region_id: str, release: str, places: list[dict], *,
+          duplicate_websites: frozenset[str],
+          duplicate_points: frozenset[str],
+          duckdb_version: str = PINNED["duckdb"]["version"]) -> dict:
     """Writes `<region>.overture.db` (PMRO v1) and returns its counts."""
+    if duplicate_websites is None or duplicate_points is None:
+        raise ValueError("duplicate_websites and duplicate_points are required")
     path = Path(path)
     path.unlink(missing_ok=True)
 
@@ -910,6 +967,7 @@ def write(path: Path, region_id: str, release: str, places: list[dict],
         "region": region_id,
         "source": f"overture@{release}",
         "tool": f"duckdb@{duckdb_version}",
+        "uris": "release",
         "west": str(west),
         "south": str(south),
         "east": str(east),
@@ -1001,6 +1059,8 @@ def check(path: Path, region_id: str | None = None) -> dict:
     if not source_val.startswith("overture@"):
         raise PackError(f"{path.name} does not name its Overture release")
     release_date = _release_date(source_val)
+    if meta.get("uris") != "release":
+        raise PackError(f"{path.name}: its links were not checked against the whole release (meta uris={meta.get('uris')!r})")
     for name, count in counted.items():
         if meta.get(name) != str(count):
             raise PackError(f"{path.name}: it names {meta.get(name)} {name} and holds {count}")
@@ -1023,11 +1083,15 @@ def file_name(region_id: str) -> str:
 
 
 def build(region, search_db: Path, out_dir: Path, duckdb_bin: Path,
-          parts: list[dict] | list[str], release: str,
-          duplicate_websites: frozenset[str] = frozenset(),
-          duplicate_points: frozenset[str] = frozenset(),
-          mirror: str = "aws") -> dict:
+          parts: list[dict] | list[str], release: str, *,
+          duplicate_websites: frozenset[str],
+          duplicate_points: frozenset[str],
+          mirror: str = "aws",
+          memory_limit: str = DEFAULT_DUCKDB_MEMORY,
+          temp_dir: Path | None = None) -> dict:
     """Builds `<region>.overture.db` into `out_dir` from Overture parts + `<region>.search.db`."""
+    if duplicate_websites is None or duplicate_points is None:
+        raise ValueError("duplicate_websites and duplicate_points are required")
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / file_name(region.id)
@@ -1035,7 +1099,8 @@ def build(region, search_db: Path, out_dir: Path, duckdb_bin: Path,
     try:
         box = region.bbox
         relevant = intersecting_parts(parts, box) if parts and isinstance(parts[0], dict) else list(parts)
-        raw_places = read_overture(duckdb_bin, relevant, box, getattr(region, "geometry", None), mirror=mirror)
+        raw_places = read_overture(duckdb_bin, relevant, box, getattr(region, "geometry", None),
+                                   mirror=mirror, memory_limit=memory_limit, temp_dir=temp_dir)
         unmatched, matched = filter_unmatched(raw_places, search_db, box)
         version = _duckdb_version(duckdb_bin)
         write(path, region.id, release, unmatched, duckdb_version=version,
@@ -1056,8 +1121,8 @@ def build(region, search_db: Path, out_dir: Path, duckdb_bin: Path,
 
 
 __all__ = [
-    "APPLICATION_ID", "FORMAT", "KIND", "MAX_FILE_BYTES", "MIN_CONFIDENCE", "NAME", "SCHEMA", "STAC_CATALOG",
-    "TRACKING_PARAMS", "build", "check", "choose_uri", "discover_release", "file_name", "filter_unmatched",
-    "fold_website", "geo_uri", "intersecting_parts", "load_osm", "match_osm", "normalize_website",
-    "point_in_geometry", "primary_website", "read_overture", "scan_release_duplicates", "write",
+    "APPLICATION_ID", "DEFAULT_DUCKDB_MEMORY", "FORMAT", "KIND", "MAX_FILE_BYTES", "MIN_CONFIDENCE", "NAME", "SCHEMA",
+    "STAC_CATALOG", "TRACKING_PARAMS", "build", "check", "choose_uri", "discover_release", "file_name",
+    "filter_unmatched", "fold_website", "geo_uri", "intersecting_parts", "load_osm", "match_osm",
+    "normalize_website", "point_in_geometry", "primary_website", "read_overture", "scan_release_duplicates", "write",
 ]

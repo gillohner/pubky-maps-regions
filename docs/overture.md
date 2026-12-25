@@ -40,13 +40,15 @@ Only Overture places meeting all four conditions enter the file:
 
 Each row's `uri` is computed deterministically across the **whole** Overture release (all open
 `>= 0.80` places worldwide), so installing or removing neighbouring regions never changes a place's
-Pubky target:
+Pubky target. `scripts/build_overture.py` refuses to build a region without `--duplicates` from
+the same release, and `write()` / `build()` require both duplicate sets without empty defaults:
 
-1. Its first valid `http://` or `https://` website, normalized with lowercased host, fragment
-   dropped, and tracking query parameters dropped (`utm_*`, `fbclid`, `gclid`, `dclid`,
-   `msclkid`, `mc_cid`, `mc_eid`, `yclid`, `igshid`, `_ga`, `_gl`) while keeping scheme, `www.`,
-   path, and other query parameters — **only if** no other open `>= 0.80` place in the release has
-   the same website after folding scheme, leading `www.`, trailing `/`, and tracking parameters.
+1. Its first valid `http://` or `https://` website (at most 500 characters; longer URLs are
+   ignored rather than cut), normalized with lowercased host, fragment and tracking query parameters
+   dropped (`utm_*`, `fbclid`, `gclid`, `dclid`, `msclkid`, `mc_cid`, `mc_eid`, `yclid`, `igshid`,
+   `_ga`, `_gl`) while keeping scheme, `www.`, path, and other query parameters — **only if** no
+   other open `>= 0.80` place in the release has the same website after folding scheme, leading
+   `www.`, trailing `/`, and tracking parameters.
 2. Otherwise `geo:<lat>,<lon>` rounded to 5 fraction digits (about 1 m, trailing zeros dropped,
    never `-0`), **only if** no other open `>= 0.80` place in the release shares that rounded point.
 3. Otherwise `NULL` (co-located places sharing a chain website or having no website stay separate
@@ -65,6 +67,7 @@ Coordinates are whole numbers of `1e-7` degrees. Words are cut with the same `no
 | `region` | The region's id, as in the manifest |
 | `source` | `overture@<release>` (e.g. `overture@2026-12-16.0`) |
 | `tool` | `duckdb@2.0.1` |
+| `uris` | `release` (checked by `overture.check()` to confirm release-wide link uniqueness) |
 | `places`, `details`, `words` | Row counts |
 | `west`, `south`, `east`, `north` | The box of its places, in `1e-7` degrees (`0` when empty) |
 
@@ -84,10 +87,19 @@ Coordinates are whole numbers of `1e-7` degrees. Words are cut with the same `no
 ## Build one yourself
 
 `scripts/build_overture.py` builds `<region>.overture.db` using the pinned DuckDB 2.0.1 binary
-(downloaded automatically into `work/tools` on Linux x86-64, or pointed to with `DUCKDB`):
+(downloaded automatically into `work/tools` on Linux x86-64, or pointed to with `DUCKDB`).
+DuckDB defaults to `--memory-limit 8GB` and spills temporary data into `work/duckdb-tmp` so the
+whole-release scan fits inside a 16 GB runner:
 
 ```sh
 python3 scripts/build_overture.py --write-duplicates work/overture-dups.json
 python3 scripts/build_overture.py --region liechtenstein --search out/liechtenstein.search.db \
   --duplicates work/overture-dups.json --out out
 ```
+
+Measured on Overture `2026-12-16.0` with `--memory-limit 8GB`: `--write-duplicates` finished in
+10 min 57 s (`657.3 s`), peaked at `8.29 GiB` (`8,687,604 KB` max RSS, `2.34 GB` spilled to
+temporary disk), read `19.38 GB` (`19,381,224,772 B`) across the point and website scans, and
+wrote a `91.7 MB` (`91,673,181 B`) JSON file (`1,906,909` shared websites and `1,761,101` shared
+points). Building Liechtenstein with that file took `5.4 s` and produced `360,448 B` with `769`
+places (`341` websites, `319` `geo:`, `109` `NULL`).

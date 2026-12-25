@@ -80,6 +80,16 @@ class UriTest(unittest.TestCase):
                     "example.ch", "https://user:pass@example.ch", "https://bad host.ch"):
             self.assertIsNone(overture.normalize_website(bad), repr(bad))
 
+    def test_normalize_website_refuses_addresses_over_max_uri(self):
+        exact = "https://example.ch/" + "a" * (overture.MAX_URI - len("https://example.ch/"))
+        self.assertEqual(len(exact), overture.MAX_URI)
+        self.assertEqual(overture.normalize_website(exact), exact)
+        too_long = exact + "b"
+        self.assertIsNone(overture.normalize_website(too_long))
+        too_long_with_tracking = "https://example.ch/?" + "a=1&" * 120 + "utm_source=maps"
+        self.assertGreater(len(too_long_with_tracking), overture.MAX_URI)
+        self.assertIsNone(overture.normalize_website(too_long_with_tracking))
+
     def test_fold_website_folds_scheme_www_trailing_slash_and_tracking(self):
         a = overture.normalize_website("https://www.Cafe.ch/menu/?id=1&utm_medium=cpc#top")
         b = overture.normalize_website("http://cafe.ch/menu?id=1&igshid=xyz")
@@ -288,9 +298,21 @@ class FileTest(unittest.TestCase):
 
     def test_empty_region_is_valid(self):
         empty = self.path.with_name("empty.overture.db")
-        overture.write(empty, "seldwyla", "2026-12-16.0", [])
+        overture.write(empty, "seldwyla", "2026-12-16.0", [],
+                       duplicate_websites=frozenset(), duplicate_points=frozenset())
         facts = overture.check(empty, "seldwyla")
         self.assertEqual((facts["places"], facts["details"]), (0, 0))
+
+    def test_write_and_build_require_duplicates_without_defaults(self):
+        with self.assertRaises(TypeError):
+            overture.write(self.path.with_name("no-dups.overture.db"), "seldwyla", "2026-12-16.0", [])  # type: ignore[call-arg]
+        with self.assertRaises(ValueError):
+            overture.write(self.path.with_name("none-dups.overture.db"), "seldwyla", "2026-12-16.0", [],
+                           duplicate_websites=None, duplicate_points=frozenset())  # type: ignore[arg-type]
+        region = geofabrik.Index(support.small_index()).get("liechtenstein")
+        with self.assertRaises(TypeError):
+            overture.build(region, Path(self.folder.name) / "missing.search.db", Path(self.folder.name),
+                           Path("/bin/true"), [], "2026-12-16.0")  # type: ignore[call-arg]
 
     def test_broken_files_are_refused(self):
         def broken(statement: str, expected: str, region: str = "seldwyla") -> None:
@@ -308,6 +330,8 @@ class FileTest(unittest.TestCase):
         broken("PRAGMA user_version = 2", "format 1")
         broken("DROP INDEX place_uri", "no place_uri index")
         broken("DROP TABLE details", "no table details")
+        broken("DELETE FROM meta WHERE key = 'uris'", "not checked against the whole release")
+        broken("UPDATE meta SET value = 'region' WHERE key = 'uris'", "not checked against the whole release")
         broken("UPDATE meta SET value = '0' WHERE key = 'places'", "names 0 places and holds 3")
         broken("DELETE FROM cell", "cell table counts 0 places")
         broken("PRAGMA user_version = 1", "of 'seldwyla', not of unterwil", region="unterwil")
@@ -330,7 +354,7 @@ def fake_duckdb(folder: Path) -> Path:
         assert m, sql
         out = Path(m.group(1))
         rows = json.loads((Path({str(folder)!r}) / "duckdb_answers.json").read_text(encoding="utf-8"))
-        if "GROUP BY 1, 2 HAVING COUNT(*) > 1" in sql:
+        if "FROM raw r" in sql:
             key = "points"
         elif "FROM keyed k JOIN dups d" in sql:
             key = "sites"
@@ -356,7 +380,12 @@ class DuckDbAndCliTest(unittest.TestCase):
             {"osm_id": 10, "name": "Gasthof Adler", "lat": 47.14, "lon": 9.52},
         ])
         (self.root / "duckdb_answers.json").write_text(json.dumps({
-            "points": [{"lat5": 47.15, "lon5": 9.53}],
+            "points": [
+                {"lat": 47.15, "lon": 9.53, "cnt": 2},
+                # Two distinct raw points whose Python f"{x:.5f}" matches even on a .xxxx5 rounding boundary.
+                {"lat": 47.000005, "lon": 9.5, "cnt": 1},
+                {"lat": 47.000014, "lon": 9.5, "cnt": 1},
+            ],
             "sites": [
                 {"site": "https://www.chain.li/", "cnt": 1},
                 {"site": "http://chain.li", "cnt": 1},
@@ -447,28 +476,49 @@ class DuckDbAndCliTest(unittest.TestCase):
         self.assertEqual(facts["source"]["release"], "1970-01-01")
         self.assertEqual(facts["places"], 2)
 
-        bad_dup = self.root / "bad-dups.json"
-        bad_dup.write_text("[]", encoding="utf-8")
+        for bad_payload, expected in (
+            ("[]", "not a JSON object"),
+            (json.dumps({"duplicate_websites": [], "duplicate_points": []}), "release"),
+            (json.dumps({"release": " 2026-12-16.0 ", "duplicate_websites": [], "duplicate_points": []}), "release"),
+            (json.dumps({"release": "2026-12-16.0", "duplicate_points": []}), "duplicate_websites"),
+            (json.dumps({"release": "2026-12-16.0", "duplicate_websites": []}), "duplicate_points"),
+            (json.dumps({"release": "2026-12-16.0", "duplicate_websites": "x", "duplicate_points": []}), "duplicate_websites"),
+            (json.dumps({"release": "2026-12-16.0", "duplicate_websites": [], "duplicate_points": [1]}), "duplicate_points"),
+        ):
+            bad_dup = self.root / "bad-dups.json"
+            bad_dup.write_text(bad_payload, encoding="utf-8")
+            with mock.patch.dict("os.environ", {"DUCKDB": str(self.duckdb)}), \
+                    mock.patch.object(sys, "argv", ["build_overture", "--region", "liechtenstein",
+                                                    "--search", str(self.search_db), "--out", str(out_dir),
+                                                    "--index", str(self.index_file), "--parquet", "local.parquet",
+                                                    "--duplicates", str(bad_dup)]):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as raised:
+                        build_overture.main()
+                self.assertIn(expected, str(raised.exception))
+
+        no_dup_out = self.root / "no-dup-out"
         with mock.patch.dict("os.environ", {"DUCKDB": str(self.duckdb)}), \
                 mock.patch.object(sys, "argv", ["build_overture", "--region", "liechtenstein",
-                                                "--search", str(self.search_db), "--out", str(out_dir),
-                                                "--index", str(self.index_file), "--parquet", "local.parquet",
-                                                "--duplicates", str(bad_dup)]):
+                                                "--search", str(self.search_db), "--out", str(no_dup_out),
+                                                "--index", str(self.index_file), "--parquet", "local.parquet"]):
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as raised:
                     build_overture.main()
-            self.assertIn("not a JSON object", str(raised.exception))
+        self.assertIn("--duplicates", str(raised.exception))
+        self.assertFalse(no_dup_out.exists())
 
     def test_cli_write_duplicates_and_build_overture(self):
         dup_file = self.root / "dups.json"
         out_dir = self.root / "out"
+        work_dir = self.root / "work"
         with mock.patch.dict("os.environ", {"DUCKDB": str(self.duckdb)}):
             for argv in (
                 ["build_overture", "--write-duplicates", str(dup_file), "--release", "2026-12-16.0",
-                 "--parquet", "local.parquet", "--work", str(self.root / "work")],
+                 "--parquet", "local.parquet", "--memory-limit", "4GB", "--work", str(work_dir)],
                 ["build_overture", "--region", "liechtenstein", "--search", str(self.search_db),
                  "--out", str(out_dir), "--index", str(self.index_file),
-                 "--parquet", "local.parquet", "--duplicates", str(dup_file), "--work", str(self.root / "work")],
+                 "--parquet", "local.parquet", "--duplicates", str(dup_file), "--work", str(work_dir)],
             ):
                 printed = io.StringIO()
                 with mock.patch.object(sys, "argv", argv):
@@ -477,7 +527,11 @@ class DuckDbAndCliTest(unittest.TestCase):
 
         dups = json.loads(dup_file.read_text(encoding="utf-8"))
         self.assertEqual(dups["duplicate_websites"], ["chain.li"])
-        self.assertEqual(dups["duplicate_points"], ["geo:47.15,9.53"])
+        self.assertEqual(dups["duplicate_points"], ["geo:47.00001,9.5", "geo:47.15,9.53"])
+        calls = [json.loads(line) for line in (self.root / "duckdb_calls").read_text(encoding="utf-8").splitlines()]
+        self.assertIn("SET memory_limit = '4GB';", calls[0]["sql"])
+        self.assertIn(f"SET temp_directory = '{work_dir / 'duckdb-tmp'}", calls[0]["sql"])
+        self.assertIn("SET memory_limit = '8GB';", calls[2]["sql"])
 
         db_path = out_dir / "liechtenstein.overture.db"
         self.assertTrue(db_path.exists())
