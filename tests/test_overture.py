@@ -361,7 +361,8 @@ def fake_duckdb(folder: Path) -> Path:
         else:
             key = "places"
         with (Path({str(folder)!r}) / "duckdb_calls").open("a", encoding="utf-8") as log:
-            log.write(json.dumps({{"key": key, "sql": sql}}) + "\\n")
+            log.write(json.dumps({{"key": key, "sql": sql, "out": str(out),
+                                   "points_exists": any(out.parent.glob("points.jsonl"))}}) + "\\n")
         out.write_text("\\n".join(json.dumps(r) for r in rows[key]) + ("\\n" if rows[key] else ""), encoding="utf-8")
         """), encoding="utf-8")
     binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
@@ -510,12 +511,15 @@ class DuckDbAndCliTest(unittest.TestCase):
 
     def test_cli_write_duplicates_and_build_overture(self):
         dup_file = self.root / "dups.json"
+        plan_info = self.root / "plan" / "overture.json"
         out_dir = self.root / "out"
         work_dir = self.root / "work"
+        temp_dir = work_dir / "duckdb-tmp"
         with mock.patch.dict("os.environ", {"DUCKDB": str(self.duckdb)}):
             for argv in (
-                ["build_overture", "--write-duplicates", str(dup_file), "--release", "2026-12-16.0",
-                 "--parquet", "local.parquet", "--memory-limit", "4GB", "--work", str(work_dir)],
+                ["build_overture", "--write-duplicates", str(dup_file), "--plan-info", str(plan_info),
+                 "--release", "2026-12-16.0", "--parquet", "local.parquet", "--memory-limit", "4GB",
+                 "--work", str(work_dir)],
                 ["build_overture", "--region", "liechtenstein", "--search", str(self.search_db),
                  "--out", str(out_dir), "--index", str(self.index_file),
                  "--parquet", "local.parquet", "--duplicates", str(dup_file), "--work", str(work_dir)],
@@ -530,8 +534,18 @@ class DuckDbAndCliTest(unittest.TestCase):
         self.assertEqual(dups["duplicate_points"], ["geo:47.00001,9.5", "geo:47.15,9.53"])
         calls = [json.loads(line) for line in (self.root / "duckdb_calls").read_text(encoding="utf-8").splitlines()]
         self.assertIn("SET memory_limit = '4GB';", calls[0]["sql"])
-        self.assertIn(f"SET temp_directory = '{work_dir / 'duckdb-tmp'}", calls[0]["sql"])
+        self.assertIn(f"SET temp_directory = '{temp_dir}", calls[0]["sql"])
         self.assertIn("SET memory_limit = '8GB';", calls[2]["sql"])
+        # All intermediate JSONL exports live inside temp_dir (not /tmp), and points.jsonl is unlinked before sites_sql.
+        for call in calls:
+            self.assertEqual(Path(call["out"]).parent.parent, temp_dir)
+        self.assertEqual(calls[1]["key"], "sites")
+        self.assertFalse(calls[1]["points_exists"])
+
+        loaded_plan = overture.read_plan_info(self.root / "plan")
+        self.assertEqual(overture.check_duplicates_file(dup_file, loaded_plan), (
+            "2026-12-16.0", frozenset(("chain.li",)), frozenset(("geo:47.00001,9.5", "geo:47.15,9.53")),
+        ))
 
         db_path = out_dir / "liechtenstein.overture.db"
         self.assertTrue(db_path.exists())
@@ -542,6 +556,79 @@ class DuckDbAndCliTest(unittest.TestCase):
         ])
         facts = overture.check(db_path, "liechtenstein")
         self.assertEqual((facts["places"], facts["details"]), (2, 2))
+
+    def test_check_duplicates_file_rejects_missing_tampered_and_wrong_release(self):
+        dups_path = self.root / "overture-dups.json"
+        facts = overture.write_duplicates_file(dups_path, "2026-12-16.0", frozenset(("a.ch",)), frozenset())
+        plan_dir = self.root / "plan"
+        overture.write_plan_info(
+            plan_dir / overture.PLAN_INFO_FILE,
+            "2026-12-16.0",
+            [{"id": "00009", "bbox": [4.0, 42.0, 35.0, 48.0], "assets": {"aws": "https://x/0.parquet"}}],
+            "aws",
+            facts,
+        )
+        expected = overture.read_plan_info(plan_dir)
+        self.assertEqual(
+            overture.check_duplicates_file(dups_path, expected),
+            ("2026-12-16.0", frozenset(("a.ch",)), frozenset()),
+        )
+
+        # Release mismatch inside plan info vs duplicates file
+        wrong_release_facts = overture.write_duplicates_file(dups_path, "2026-12-17.0", frozenset(("a.ch",)), frozenset())
+        expected_wrong = dict(expected, duplicates={"size": wrong_release_facts["size"],
+                                                     "sha256": wrong_release_facts["sha256"]})
+        with self.assertRaises(cut.PackError) as raised:
+            overture.check_duplicates_file(dups_path, expected_wrong)
+        self.assertIn("for release '2026-12-17.0', not '2026-12-16.0'", str(raised.exception))
+
+        # Tampered bytes
+        dups_path.write_text(dups_path.read_text() + " ", encoding="utf-8")
+        with self.assertRaises(cut.PackError) as raised:
+            overture.check_duplicates_file(dups_path, expected)
+        self.assertIn("not the one the plan names", str(raised.exception))
+
+        # Missing file
+        dups_path.unlink()
+        with self.assertRaises(cut.PackError) as raised:
+            overture.check_duplicates_file(dups_path, expected)
+        self.assertIn("is missing", str(raised.exception))
+
+    def test_read_plan_info_rejects_malformed_or_unsafe_entries(self):
+        plan_dir = self.root / "bad-plan"
+        plan_dir.mkdir()
+        valid = {
+            "release": "2026-12-16.0",
+            "mirror": "aws",
+            "parts": [{"id": "0", "bbox": [4.0, 42.0, 35.0, 48.0], "assets": {"aws": "https://x/0.parquet"}}],
+            "duplicates": {"size": 10, "sha256": "a" * 64},
+        }
+        cases = [
+            ("{bad json", "could not read"),
+            ("[]", "not a JSON object"),
+            (dict(valid, release=" 2026-12-16.0 "), "release"),
+            (dict(valid, mirror="gcp"), "invalid mirror"),
+            (dict(valid, parts=[]), "parts"),
+            (dict(valid, parts=[{"id": "0", "bbox": ["x", 0, 1, 1], "assets": {"aws": "https://x/0.parquet"}}]),
+             "invalid part bbox"),
+            (dict(valid, parts=[{"id": "0", "bbox": [True, 0, 1, 1], "assets": {"aws": "https://x/0.parquet"}}]),
+             "invalid part bbox"),
+            (dict(valid, parts=[{"id": "0", "bbox": [float("nan"), 0, 1, 1], "assets": {"aws": "https://x/0.parquet"}}]),
+             "invalid part bbox"),
+            (dict(valid, parts=[{"id": "0", "bbox": [10.0, 0.0, 5.0, 1.0], "assets": {"aws": "https://x/0.parquet"}}]),
+             "inverted part bbox"),
+            (dict(valid, parts=[{"id": "0", "bbox": [4.0, 42.0, 35.0, 48.0], "assets": {"aws": "file:///etc/passwd"}}]),
+             "invalid part assets"),
+            (dict(valid, duplicates={"size": 10, "sha256": "Z" * 64}), "duplicates"),
+            (dict(valid, duplicates={"size": True, "sha256": "a" * 64}), "duplicates"),
+        ]
+        for payload, expected in cases:
+            (plan_dir / overture.PLAN_INFO_FILE).write_text(
+                payload if isinstance(payload, str) else json.dumps(payload), encoding="utf-8",
+            )
+            with self.assertRaises(cut.PackError, msg=repr(payload)) as raised:
+                overture.read_plan_info(plan_dir)
+            self.assertIn(expected, str(raised.exception))
 
 
 if __name__ == "__main__":

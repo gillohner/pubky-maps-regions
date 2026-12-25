@@ -12,8 +12,8 @@ Usage:
   build_overture.py --region <id> --search <file.search.db> --duplicates <file.json> --out <dir>
                     [--release <tag>] [--index <index-v1.json>] [--parquet <file_or_url>...]
                     [--mirror aws|azure] [--memory-limit <size>] [--work <dir>]
-  build_overture.py --write-duplicates <file.json> [--release <tag>] [--parquet <file_or_url>...]
-                    [--mirror aws|azure] [--memory-limit <size>] [--work <dir>]
+  build_overture.py --write-duplicates <file.json> [--plan-info <overture.json>] [--release <tag>]
+                    [--parquet <file_or_url>...] [--mirror aws|azure] [--memory-limit <size>] [--work <dir>]
 
 Prints the file's facts as JSON (or the duplicate-index summary with --write-duplicates).
 """
@@ -29,23 +29,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from regionpacks import cut, geofabrik, overture, tools  # noqa: E402
 
 
-def _read_duplicates(path: Path) -> tuple[str, frozenset[str], frozenset[str]]:
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError(f"{path} is not a JSON object")
-    release = data.get("release")
-    if not isinstance(release, str) or not release or release != release.strip():
-        raise ValueError(f"{path}: missing or invalid 'release'")
-    overture._release_date(f"overture@{release}")
-    websites = data.get("duplicate_websites")
-    if not isinstance(websites, list) or not all(isinstance(item, str) for item in websites):
-        raise ValueError(f"{path}: missing or invalid 'duplicate_websites' list")
-    points = data.get("duplicate_points")
-    if not isinstance(points, list) or not all(isinstance(item, str) for item in points):
-        raise ValueError(f"{path}: missing or invalid 'duplicate_points' list")
-    return release, frozenset(websites), frozenset(points)
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--region", help="the region's id, as in Geofabrik's index")
@@ -56,6 +39,7 @@ def main() -> None:
     parser.add_argument("--parquet", nargs="+", help="local or remote Overture parquet files instead of STAC")
     parser.add_argument("--duplicates", help="JSON file written by --write-duplicates for the release (required)")
     parser.add_argument("--write-duplicates", help="scan the release and write duplicate websites/points to JSON")
+    parser.add_argument("--plan-info", help="with --write-duplicates: also write release, parts and digest JSON")
     parser.add_argument("--mirror", default="aws", choices=("aws", "azure"), help="Overture STAC mirror")
     parser.add_argument("--memory-limit", default=overture.DEFAULT_DUCKDB_MEMORY,
                         help=f"DuckDB memory limit (default: {overture.DEFAULT_DUCKDB_MEMORY})")
@@ -67,6 +51,8 @@ def main() -> None:
     try:
         memory_limit = overture._checked_memory_limit(args.memory_limit)
         if args.release is not None:
+            if not args.release or args.release != args.release.strip():
+                raise ValueError(f"invalid release {args.release!r}")
             overture._release_date(f"overture@{args.release}")
         if args.write_duplicates:
             duckdb_bin = tools.tool("duckdb", work / "tools")
@@ -78,19 +64,16 @@ def main() -> None:
             dup_websites, dup_points = overture.scan_release_duplicates(
                 duckdb_bin, parts, mirror=args.mirror, memory_limit=memory_limit, temp_dir=temp_dir,
             )
-            target = Path(args.write_duplicates)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            payload = {
-                "release": release,
-                "duplicate_websites": sorted(dup_websites),
-                "duplicate_points": sorted(dup_points),
-            }
-            target.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")
+            dups_facts = overture.write_duplicates_file(
+                Path(args.write_duplicates), release, dup_websites, dup_points,
+            )
+            if args.plan_info:
+                overture.write_plan_info(Path(args.plan_info), release, parts, args.mirror, dups_facts)
             print(json.dumps({
                 "release": release,
                 "duplicate_websites": len(dup_websites),
                 "duplicate_points": len(dup_points),
-                "path": str(target),
+                "path": str(Path(args.write_duplicates)),
             }, indent=1))
             return
 
@@ -103,7 +86,7 @@ def main() -> None:
         index = geofabrik.Index.read(Path(args.index) if args.index else geofabrik.SNAPSHOT)
         region = index.get(args.region)
 
-        dup_release, dup_websites, dup_points = _read_duplicates(Path(args.duplicates))
+        dup_release, dup_websites, dup_points = overture.read_duplicates_file(Path(args.duplicates))
         duckdb_bin = tools.tool("duckdb", work / "tools")
 
         if args.parquet:

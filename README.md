@@ -98,23 +98,27 @@ against pinned SHA-256 sums. On another system, install these versions yourself 
    .venv/bin/pip install --no-deps --require-hashes -r requirements-search.txt
    ```
 
-4. Build the region's pack and its search file into `out/`:
+4. Build the region's pack, search file and Overture places file into `out/` (or pass
+   `--no-overture` to skip Overture and build only the map and search file):
 
    ```sh
-   .venv/bin/python scripts/build_packs.py --regions liechtenstein --inputs inputs --out out
+   python3 scripts/build_overture.py --write-duplicates overture-dups.json
+   .venv/bin/python scripts/build_packs.py --regions liechtenstein --inputs inputs --overture-dups overture-dups.json --out out
    ```
 
    The command downloads the region's extract from Geofabrik, checks it against Geofabrik's MD5
-   sum, builds the tiles and the search file, and deletes the extract. Liechtenstein takes a few
-   seconds and makes 2.3 MB of map and 0.8 MB of search; Switzerland's extract is 553 MB, its pack
-   349 MB and its search file 138 MB. It ends with one line per region:
+   sum, builds the tiles, the search file and the Overture places file, and deletes the extract.
+   Liechtenstein takes a few seconds and makes 2.3 MB of map, 0.8 MB of search and 0.4 MB of
+   Overture places; Switzerland's extract is 553 MB, its pack 349 MB, its search file 138 MB and its
+   Overture places file 60 MB. It ends with one line per region:
 
    ```text
-   1/1 liechtenstein: extract 3.5 MB (1 s), openmaptiles 2.3 MB (143 tiles, 8 s), search 0.8 MB (3237 places, 12561 addresses, 1819 with details, 1 s), 10 s
+   1/1 liechtenstein: extract 3.5 MB (1 s), openmaptiles 2.3 MB (143 tiles, 8 s), search 0.8 MB (3237 places, 12561 addresses, 1819 with details, 1 s), overture 0.4 MB (769 places, 555 matched OSM, 750 with details, 5 s), 15 s
    ```
 
-   `--no-search` builds only the map and needs no pyosmium. `--builder versatiles` cuts the region
-   from VersaTiles' planet files instead and needs no inputs; it makes no search file.
+   `--no-search --no-overture` builds only the map and needs no pyosmium or DuckDB. `--builder
+   versatiles` cuts the region from VersaTiles' planet files instead and needs no inputs; it makes
+   no search or Overture file.
 
 To also get the world pack, the boundaries and a manifest for your packs, see
 [Build a whole manifest locally](docs/pipeline.md#build-a-whole-manifest-locally).

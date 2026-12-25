@@ -39,6 +39,8 @@ SCHEMA = f"pubky-maps-overture@{FORMAT}"
 APPLICATION_ID = 0x504D524F
 NAME = "overture"
 KIND = "overture"
+DUPLICATES_FILE = "overture-dups.json"
+PLAN_INFO_FILE = "overture.json"
 
 STAC_CATALOG = "https://stac.overturemaps.org/catalog.json"
 MIN_CONFIDENCE = 0.80
@@ -360,6 +362,14 @@ def _run_with_mirrors(duckdb_bin: Path, parts: list[dict] | list[str], mirror: s
     raise last_error
 
 
+def _temp_root(temp_dir: Path | None) -> Path | None:
+    if temp_dir is None:
+        return None
+    root = Path(temp_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
 def scan_release_duplicates(duckdb_bin: Path, parts: list[dict] | list[str],
                             mirror: str = "aws",
                             memory_limit: str = DEFAULT_DUCKDB_MEMORY,
@@ -367,7 +377,7 @@ def scan_release_duplicates(duckdb_bin: Path, parts: list[dict] | list[str],
     """Finds folded websites and rounded `geo:` points shared by 2+ open `>= 0.80` places in the release."""
     if not parts:
         return frozenset(), frozenset()
-    with tempfile.TemporaryDirectory() as folder:
+    with tempfile.TemporaryDirectory(dir=_temp_root(temp_dir), prefix="overture-dups-") as folder:
         root = Path(folder)
         points_file = root / "points.jsonl"
         sites_file = root / "sites.jsonl"
@@ -436,8 +446,6 @@ def scan_release_duplicates(duckdb_bin: Path, parts: list[dict] | list[str],
 
         _run_with_mirrors(duckdb_bin, parts, mirror, points_sql, points_file,
                           memory_limit=memory_limit, temp_dir=temp_dir)
-        _run_with_mirrors(duckdb_bin, parts, mirror, sites_sql, sites_file,
-                          memory_limit=memory_limit, temp_dir=temp_dir)
 
         point_counts: dict[str, int] = defaultdict(int)
         if points_file.exists():
@@ -453,7 +461,11 @@ def scan_release_duplicates(duckdb_bin: Path, parts: list[dict] | list[str],
                             and isinstance(lon, (int, float)) and not isinstance(lon, bool)
                             and math.isfinite(lat) and math.isfinite(lon) and cnt > 0):
                         point_counts[geo_uri(float(lat), float(lon))] += cnt
+        points_file.unlink(missing_ok=True)
         dup_points = frozenset(point for point, count in point_counts.items() if count > 1)
+
+        _run_with_mirrors(duckdb_bin, parts, mirror, sites_sql, sites_file,
+                          memory_limit=memory_limit, temp_dir=temp_dir)
 
         folded_counts: dict[str, int] = defaultdict(int)
         if sites_file.exists():
@@ -498,7 +510,7 @@ def read_overture(duckdb_bin: Path, parts: list[dict] | list[str], bbox: tuple[f
     if not parts:
         return []
     west, south, east, north = bbox
-    with tempfile.TemporaryDirectory() as folder:
+    with tempfile.TemporaryDirectory(dir=_temp_root(temp_dir), prefix="overture-read-") as folder:
         out_path = Path(folder) / "places.jsonl"
 
         def places_sql(sources: list[str]) -> str:
@@ -1078,6 +1090,135 @@ def check(path: Path, region_id: str | None = None) -> dict:
     }
 
 
+def read_duplicates_file(path: Path) -> tuple[str, frozenset[str], frozenset[str]]:
+    """Reads and strictly validates an Overture duplicates JSON file."""
+    path = Path(path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise PackError(f"{path}: could not read Overture duplicates: {error}") from error
+    if not isinstance(data, dict):
+        raise PackError(f"{path} is not a JSON object")
+    release = data.get("release")
+    if not isinstance(release, str) or not release or release != release.strip():
+        raise PackError(f"{path}: missing or invalid 'release'")
+    _release_date(f"overture@{release}")
+    websites = data.get("duplicate_websites")
+    if not isinstance(websites, list) or not all(isinstance(item, str) for item in websites):
+        raise PackError(f"{path}: missing or invalid 'duplicate_websites' list")
+    points = data.get("duplicate_points")
+    if not isinstance(points, list) or not all(isinstance(item, str) for item in points):
+        raise PackError(f"{path}: missing or invalid 'duplicate_points' list")
+    return release, frozenset(websites), frozenset(points)
+
+
+def write_duplicates_file(path: Path, release: str,
+                          duplicate_websites: frozenset[str],
+                          duplicate_points: frozenset[str]) -> dict:
+    """Writes the release-wide duplicates JSON file and returns its size and SHA-256."""
+    _release_date(f"overture@{release}")
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "release": release,
+        "duplicate_websites": sorted(duplicate_websites),
+        "duplicate_points": sorted(duplicate_points),
+    }
+    path.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")
+    return {"release": release, "size": path.stat().st_size, "sha256": sha256_of(path)}
+
+
+def write_plan_info(path: Path, release: str, parts: list[dict] | list[str], mirror: str,
+                    duplicates_facts: dict) -> dict:
+    """Writes `<plan>/overture.json` pinning the Overture release, STAC parts and duplicates digest."""
+    _release_date(f"overture@{release}")
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    serial_parts: list[dict | str] = []
+    for part in parts:
+        if isinstance(part, str):
+            serial_parts.append(part)
+        else:
+            serial_parts.append({
+                "id": part.get("id", ""),
+                "bbox": [float(v) for v in part["bbox"]],
+                "assets": dict(part["assets"]),
+            })
+    info = {
+        "release": release,
+        "mirror": mirror,
+        "parts": serial_parts,
+        "duplicates": {"size": int(duplicates_facts["size"]), "sha256": str(duplicates_facts["sha256"])},
+    }
+    path.write_text(json.dumps(info, indent=1) + "\n", encoding="utf-8")
+    return info
+
+
+def read_plan_info(plan_dir: Path) -> dict:
+    """Reads and validates `<plan>/overture.json`."""
+    path = Path(plan_dir) / PLAN_INFO_FILE
+    try:
+        info = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise PackError(f"{path}: could not read the plan's Overture info: {error}") from error
+    if not isinstance(info, dict):
+        raise PackError(f"{path}: not a JSON object")
+    release = info.get("release")
+    if not isinstance(release, str) or not release or release != release.strip():
+        raise PackError(f"{path}: missing or invalid 'release'")
+    _release_date(f"overture@{release}")
+    mirror = info.get("mirror")
+    if not isinstance(mirror, str) or mirror not in ("aws", "azure"):
+        raise PackError(f"{path}: invalid mirror {mirror!r}")
+    parts = info.get("parts")
+    if not isinstance(parts, list) or not parts:
+        raise PackError(f"{path}: missing or empty 'parts'")
+    parsed_parts: list[dict | str] = []
+    for part in parts:
+        if isinstance(part, str) and part:
+            parsed_parts.append(part)
+        elif isinstance(part, dict):
+            bbox = part.get("bbox")
+            assets = part.get("assets")
+            if (not isinstance(bbox, list) or len(bbox) != 4
+                    or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v))
+                           for v in bbox)):
+                raise PackError(f"{path}: invalid part bbox")
+            west, south, east, north = (float(v) for v in bbox)
+            if west > east or south > north:
+                raise PackError(f"{path}: inverted part bbox")
+            if (not isinstance(assets, dict) or not assets
+                    or any(not isinstance(k, str) or not k or not isinstance(v, str)
+                           or urllib.parse.urlsplit(v).scheme != "https" for k, v in assets.items())):
+                raise PackError(f"{path}: invalid part assets")
+            parsed_parts.append({
+                "id": str(part.get("id", "")),
+                "bbox": (west, south, east, north),
+                "assets": dict(assets),
+            })
+        else:
+            raise PackError(f"{path}: invalid part entry")
+    dups = info.get("duplicates")
+    if (not isinstance(dups, dict) or not isinstance(dups.get("size"), int) or isinstance(dups.get("size"), bool)
+            or dups["size"] <= 0 or not isinstance(dups.get("sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", dups["sha256"])):
+        raise PackError(f"{path}: missing or invalid 'duplicates' size/sha256")
+    return {"release": release, "mirror": mirror, "parts": parsed_parts, "duplicates": dups}
+
+
+def check_duplicates_file(path: Path, expected: dict) -> tuple[str, frozenset[str], frozenset[str]]:
+    """Checks `path` against `<plan>/overture.json` and returns `(release, dup_websites, dup_points)`."""
+    path = Path(path)
+    if not path.exists():
+        raise PackError(f"the Overture duplicates file {path.name} is missing (the build's cache was not restored)")
+    if path.stat().st_size != expected["duplicates"]["size"] or sha256_of(path) != expected["duplicates"]["sha256"]:
+        raise PackError(f"the Overture duplicates file {path.name} is not the one the plan names")
+    release, dup_websites, dup_points = read_duplicates_file(path)
+    if release != expected["release"]:
+        raise PackError(f"the Overture duplicates file is for release {release!r}, not {expected['release']!r}")
+    return release, dup_websites, dup_points
+
+
 def file_name(region_id: str) -> str:
     return f"{file_stem(region_id)}.{NAME}.db"
 
@@ -1121,8 +1262,10 @@ def build(region, search_db: Path, out_dir: Path, duckdb_bin: Path,
 
 
 __all__ = [
-    "APPLICATION_ID", "DEFAULT_DUCKDB_MEMORY", "FORMAT", "KIND", "MAX_FILE_BYTES", "MIN_CONFIDENCE", "NAME", "SCHEMA",
-    "STAC_CATALOG", "TRACKING_PARAMS", "build", "check", "choose_uri", "discover_release", "file_name",
-    "filter_unmatched", "fold_website", "geo_uri", "intersecting_parts", "load_osm", "match_osm",
-    "normalize_website", "point_in_geometry", "primary_website", "read_overture", "scan_release_duplicates", "write",
+    "APPLICATION_ID", "DEFAULT_DUCKDB_MEMORY", "DUPLICATES_FILE", "FORMAT", "KIND", "MAX_FILE_BYTES",
+    "MIN_CONFIDENCE", "NAME", "PLAN_INFO_FILE", "SCHEMA", "STAC_CATALOG", "TRACKING_PARAMS", "build",
+    "check", "check_duplicates_file", "choose_uri", "discover_release", "file_name", "filter_unmatched",
+    "fold_website", "geo_uri", "intersecting_parts", "load_osm", "match_osm", "normalize_website",
+    "point_in_geometry", "primary_website", "read_duplicates_file", "read_overture", "read_plan_info",
+    "scan_release_duplicates", "write", "write_duplicates_file", "write_plan_info",
 ]

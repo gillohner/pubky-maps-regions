@@ -278,3 +278,29 @@ def fake_search(extract: Path, region_id: str, out_dir: Path) -> dict:
     facts = search.check(path, region_id)
     facts["seconds"] = 0.1
     return facts
+
+
+def fake_overture(region_id: str, out_dir: Path, release: str = "2026-12-16.0") -> dict:
+    """A stand-in for overture.build: a real Overture places file of one place, written without DuckDB."""
+    from regionpacks import overture
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / overture.file_name(region_id)
+    place = {
+        "id": f"ov-{region_id}",
+        "name": f"Shop of {region_id}",
+        "lat": 47.1,
+        "lon": 8.1,
+        "confidence": 0.9,
+        "category": "cafe",
+        "websites": [f"https://{region_id.replace('/', '-')}.example.ch/"],
+        "phones": [],
+        "emails": [],
+    }
+    overture.write(path, region_id, release, [place],
+                   duplicate_websites=frozenset(), duplicate_points=frozenset())
+    facts = overture.check(path, region_id)
+    facts["matched"] = 0
+    facts["seconds"] = 0.1
+    return facts
