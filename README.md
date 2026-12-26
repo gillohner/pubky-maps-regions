@@ -14,6 +14,7 @@ largest (Sweden) 1.7 GB. The packs are the files of this repository's
 | --- | --- |
 | `<region>.openmaptiles.pmtiles` | The region's map: vector tiles in the OpenMapTiles schema, zoom 0 to 14, built from the region's OpenStreetMap extract |
 | `<region>.search.db` | The region's search: its named places, its addresses by street and house number, and the details of its places (opening hours, phone, website), built from the same extract |
+| `<region>.transit.pmtiles` | The region's passenger public transport lines and stops (vector tiles, zoom 6 to 14), built from the same extract |
 | `<region>.overture.db` | Overture Maps places (`confidence >= 0.80`) inside the region that are missing from OpenStreetMap, kept separate from OpenStreetMap's search file |
 | `world.osm-vector.pmtiles`, `world.landcover-vector.pmtiles` | The whole world at zoom 0 to 6 in the Shortbread schema, with land cover: the map around the regions |
 | `boundaries-<continent>.geojson.gz` | The polygon of every region, to find the region a place is in |
@@ -40,8 +41,9 @@ largest (Sweden) 1.7 GB. The packs are the files of this repository's
 - **Map data:** OpenStreetMap, © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright),
   available under the [Open Database License](https://opendatacommons.org/licenses/odbl/) (ODbL), in
   [Geofabrik](https://download.geofabrik.de/)'s extracts of each region (ODbL 1.0).
-- **Search file of a region:** read from the same extract with
-  [pyosmium](https://osmcode.org/pyosmium/). It holds OpenStreetMap data only (ODbL).
+- **Search and transit files of a region:** read from the same extract with
+  [pyosmium](https://osmcode.org/pyosmium/). Both hold OpenStreetMap data only (ODbL). See
+  [The search file](docs/search.md) and [The transit pack](docs/transit.md).
 - **Overture places file of a region:** built from [Overture Maps](https://overturemaps.org/)
   `places/place` GeoParquet releases with [DuckDB](https://duckdb.org/) 2.0.1, filtered to places
   not matched in `<region>.search.db`: Overture Maps Foundation (CDLA-Permissive-2.0), Foursquare

@@ -111,14 +111,17 @@ class WorkflowRulesTest(unittest.TestCase):
         self.assertIn('python="$RUNNER_TEMP/venv/bin/python"', jobs["packs"])
         self.assertIn('"$python" -I scripts/build_packs.py "${args[@]}"', jobs["packs"])
         self.assertNotIn("--no-search", build, "every Planetiler build makes search files")
+        self.assertNotIn("--no-transit", build, "every Planetiler build makes transit files")
         self.assertIn("liechtenstein.search.db", jobs["rehearsal"], "the rehearsal's manifest must name the search file")
+        self.assertIn("liechtenstein.transit.pmtiles", jobs["rehearsal"], "the rehearsal's manifest must name the transit file")
         self.assertIn("      - requirements-search.txt", build.split("\n  schedule:")[0])
         self.assertIn(install, test)
         self.assertIn("tests were skipped", test, "with pyosmium installed no test may be skipped")
         pins = (Path(__file__).resolve().parent.parent / "requirements-search.txt").read_text()
         self.assertRegex(pins, r"(?m)^osmium==4\.4\.0 \\\n    --hash=sha256:[0-9a-f]{64}$")
-        from regionpacks import search
+        from regionpacks import search, transit
         self.assertIn(f"osmium=={search.PYOSMIUM} ", pins)
+        self.assertEqual(transit.PYOSMIUM, search.PYOSMIUM)
 
     def test_step_keys_align_in_every_workflow(self):
         """Checks stdlib-only that every workflow step's mapping keys align two spaces inside `- ...`."""

@@ -97,6 +97,7 @@ jobs:
           python3 -I scripts/build_finish.py --plan plan --facts "$out/packs.json" --out "$out" --work "$work"
           python3 -I scripts/verify_manifest.py "$out/regions.unsigned.json" --unsigned --files "$out" --all-files
           grep -q '"search":{"url":"[^"]*/liechtenstein.search.db"' "$out/regions.unsigned.json"
+          grep -q '"transit":{"url":"[^"]*/liechtenstein.transit.pmtiles"' "$out/regions.unsigned.json"
           grep -q '"overture":{"url":"[^"]*/liechtenstein.overture.db"' "$out/regions.unsigned.json"
       - name: Liechtenstein with the VersaTiles cut (the fallback)
         run: |

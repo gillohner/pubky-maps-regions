@@ -187,6 +187,10 @@ def describe(manifest: dict, builder: str) -> str:
     if found:
         made += (f"- Search: each region's places, addresses and place details from the same extract "
                  f"({found['schema'].replace('@', ' ')}, built with {found['tool'].replace('@', ' ')}).\n")
+    tr = manifest["sources"].get("transit")
+    if tr:
+        made += (f"- Transit: each region's passenger transit lines and stops from the same extract "
+                 f"({tr['schema'].replace('@', ' ')}, built with {tr['tool'].replace('@', ' ')}), zoom 6 to 14.\n")
     overture = manifest["sources"].get("overture")
     if overture:
         made += (f"- Overture places: unmatched Overture Maps places "
