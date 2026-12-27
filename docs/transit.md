@@ -25,7 +25,9 @@ writes the file.
 
 Built from OpenStreetMap `type=route` relations whose `route` tag is one of `train`, `subway`,
 `light_rail`, `monorail`, `tram`, `ferry`, `trolleybus` or `bus` (skipping `disused`, `abandoned`,
-`construction` and `proposed` relations, as well as `platform` and `stop` member ways).
+`construction` and `proposed` relations, `platform` and `stop` member ways, and long-distance
+`route=bus` coaches identified by `service=long_distance|international|coach`, coach brand in
+`network`/`operator`, or a member-way span above `100 km` unless `service=regional`).
 
 | Mode | `minzoom` | Notes |
 | --- | ---: | --- |
@@ -47,21 +49,23 @@ exact same spec inside a tile are coalesced into longer `LineString`s for uprigh
 | `minzoom` | Number | Zoom threshold (`6`, `8`, `10`, `11` or `13`) |
 | `rel_id` | Number | Primary OSM relation ID |
 | `name`, `from`, `to`, `operator` | String | Primary route metadata (`from`/`to` filled from first/last named stop when absent) |
-| `routes` | String | When >1 route uses the segment, compact JSON of up to 8 routes (`[rel_id, ref, from, to, colour]`), one per distinct `ref` first |
+| `routes` | String | When >1 distinct line uses the segment, compact JSON of up to 8 lines (`[rel_id, ref, from, to, colour]`), one per distinct `ref` |
 
 ### `transit_stops` (`Point`)
 
 Built from named `railway=station|halt|tram_stop|subway_entrance`, `highway=bus_stop`,
-`amenity=ferry_terminal` and modal `public_transport=station|platform` nodes and closed ways,
-deduplicated per `(normalized name, mode)` within `150 m` while merging the serving `rel_ids` and
-`refs`.
+`amenity=ferry_terminal|bus_station` and modal `public_transport=station|platform` nodes and closed
+ways (skipping standalone numbered/labelled `public_transport=platform` items), deduplicated per
+`(normalized name, mode)` within `150 m` keeping primary stop tags before `public_transport`
+elements and entrances, nodes before ways, and lowest OSM ID first, while merging the serving
+`rel_ids` and `refs`.
 
 | Field | Type | Value |
 | --- | --- | --- |
 | `osm_type`, `osm_id` | Number | Representative OSM element (`0` node, `1` way) |
 | `name` | String | Stop name |
 | `mode` | String | `rail`, `subway`, `tram`, `ferry` or `bus` |
-| `rank`, `minzoom` | Number | `1` (`z10`) stations (`railway=station`), subway stations, ferry terminals, or non-bus stops with >= 5 lines; `2` (`z12`) halts, tram stops, subway entrances, `public_transport=station`, non-bus stops with >= 2 lines, or bus hubs with >= 4 lines; `3` (`z13`) other bus stops |
+| `rank`, `minzoom` | Number | `1` (`z10`) stations (`railway=station`), subway stations, ferry terminals, or non-bus stops with >= 5 lines; `2` (`z12`) halts, `amenity=bus_station`, tram stops, subway entrances, `public_transport=station`, non-bus stops with >= 2 lines, or bus hubs with >= 4 lines; `3` (`z13`) other bus stops |
 | `refs` | String | Comma-separated sorted line numbers serving the stop |
 | `rel_ids` | String | Comma-separated OSM relation IDs (up to 8) |
 

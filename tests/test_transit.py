@@ -180,12 +180,80 @@ class TransitRulesTest(unittest.TestCase):
         self.assertEqual(transit.stop_kind_of({"railway": "station", "subway": "yes", "train": "yes"}), ("rail", 0, 1))
         self.assertEqual(transit.stop_kind_of({"railway": "station", "subway": "yes"}), ("subway", 0, 1))
         self.assertEqual(transit.stop_kind_of({"amenity": "ferry_terminal"}), ("ferry", 2, 1))
+        self.assertEqual(transit.stop_kind_of({"amenity": "bus_station"}), ("bus", 3, 2))
         self.assertEqual(transit.stop_kind_of({"railway": "tram_stop"}), ("tram", 4, 2))
         self.assertEqual(transit.stop_kind_of({"highway": "bus_stop"}), ("bus", 5, 3))
+        self.assertEqual(transit.stop_kind_of({"public_transport": "station"}, {"tram"}), ("tram", 6, 2))
         self.assertEqual(transit.stop_kind_of({"public_transport": "platform"}, {"bus"}), ("bus", 7, 3))
+        self.assertEqual(transit.stop_kind_of({"railway": "subway_entrance"}), ("subway", 8, 2))
+        # Standalone numbered/labelled platforms are not stops of their own; named stops are kept.
+        for plat in ("1", "2", "19", "20", "3/4", "Platform 1", "Platforms 1;2", "Eastbound Platform 2", "Steig 1"):
+            self.assertIsNone(transit.stop_kind_of({"public_transport": "platform"}, {"rail"}, name=plat), plat)
+        self.assertEqual(
+            transit.stop_kind_of({"public_transport": "platform"}, {"bus"}, name="Quai Philippe Suchard"),
+            ("bus", 7, 3),
+        )
         self.assertIsNone(transit.stop_kind_of({"public_transport": "platform"}, set()))
         self.assertIsNone(transit.stop_kind_of({"railway": "station", "disused": "yes"}))
         self.assertIsNone(transit.stop_kind_of({"highway": "bus_stop", "state": "proposed"}))
+
+    def test_coach_filtering_drops_coaches_and_keeps_regional_operators(self):
+        for tags in (
+            {"route": "bus", "service": "long_distance", "operator": "Some Bus"},
+            {"route": "bus", "service": "international", "ref": "107"},
+            {"route": "bus", "network": "Flixbus", "operator": "Stiefvater Fernreisen GmbH", "ref": "007/033"},
+            {"route": "bus", "network": "BlaBlaCar Bus", "operator": "VFD"},
+            {"route": "bus", "operator": "Eurolines/Isilinies"},
+            {"route": "bus", "network": "Megabus"},
+            {"route": "bus", "network": "National Express", "operator": "National Express"},
+            {"route": "bus", "operator": "RegioJet"},
+        ):
+            self.assertTrue(transit.is_coach_bus(tags), tags)
+
+        for tags in (
+            {"route": "bus", "operator": "National Express West Midlands", "network": "TfWM", "ref": "50"},
+            {"route": "bus", "operator": "PAG", "ref": "171"},
+            {"route": "bus", "operator": "VBL", "network": "Passepartout", "ref": "1"},
+            {"route": "bus", "network": "TrawsCymru", "service": "regional", "ref": "T1"},
+        ):
+            self.assertFalse(transit.is_coach_bus(tags), tags)
+
+    def test_stop_priority_matches_real_four_city_elements(self):
+        def mk(osm_type, osm_id, name, tags, mode_hint=None):
+            mode, prio, rank = transit.stop_kind_of(tags, mode_hint or set(), name=name)
+            return {
+                "osm_type": osm_type, "osm_id": osm_id, "name": name, "nname": transit.search.normalize(name),
+                "mode": mode, "prio": prio, "rank": rank, "lat": 473_779_000, "lon": 85_403_000, "rel_ids": [1],
+            }
+
+        # Zürich HB: railway=station node/1236383343 beats public_transport=station way/1420729449
+        zh = transit.deduplicate_stops([
+            mk(transit.WAY, 1420729449, "Zürich Hauptbahnhof", {"public_transport": "station", "train": "yes"}),
+            mk(transit.NODE, 1236383343, "Zürich Hauptbahnhof", {"railway": "station", "public_transport": "station"}),
+        ], {})
+        self.assertEqual([(s["osm_type"], s["osm_id"]) for s in zh], [(transit.NODE, 1236383343)])
+
+        # Luzern Bahnhof: amenity=bus_station node/1939897955 beats way/134989616, bus_stop node/598172352, and platform way/684149094
+        lu = transit.deduplicate_stops([
+            mk(transit.WAY, 684149094, "Luzern Bahnhof", {"public_transport": "platform", "bus": "yes"}),
+            mk(transit.NODE, 598172352, "Luzern Bahnhof", {"highway": "bus_stop", "bus": "yes"}),
+            mk(transit.WAY, 134989616, "Luzern Bahnhof", {"amenity": "bus_station", "public_transport": "station"}),
+            mk(transit.NODE, 1939897955, "Luzern Bahnhof", {"amenity": "bus_station", "public_transport": "station"}),
+        ], {})
+        self.assertEqual([(s["osm_type"], s["osm_id"]) for s in lu], [(transit.NODE, 1939897955)])
+
+        # London & Tokyo: primary stop beats platform/entrance; node beats way; lowest id breaks ties.
+        lon_tok = transit.deduplicate_stops([
+            mk(transit.NODE, 300, "Charing Cross", {"railway": "subway_entrance"}),
+            mk(transit.WAY, 200, "Charing Cross", {"public_transport": "station", "subway": "yes"}),
+            mk(transit.NODE, 400, "Charing Cross", {"railway": "station", "station": "subway"}),
+            mk(transit.WAY, 10, "大手町", {"railway": "station", "station": "subway"}),
+            mk(transit.NODE, 50, "大手町", {"railway": "station", "station": "subway"}),
+            mk(transit.NODE, 40, "大手町", {"railway": "station", "station": "subway"}),
+        ], {})
+        by_name = {s["name"]: (s["osm_type"], s["osm_id"]) for s in lon_tok}
+        self.assertEqual(by_name["Charing Cross"], (transit.NODE, 400))
+        self.assertEqual(by_name["大手町"], (transit.NODE, 40))
 
     def test_stop_deduplication_merges_same_name_and_mode_within_150m_and_keeps_bus_off_z10(self):
         routes = {
@@ -376,11 +444,17 @@ class ExtractTest(unittest.TestCase):
             writer.add_node(osmium.osm.mutable.Node(
                 id=20, location=(8.3120, 47.0515),
                 tags={"public_transport": "station", "tram": "yes", "name": "Bahnhof Tram"}))
-            # Two contiguous ways forming S1 & S9 corridor, plus a platform way that must be skipped as route line.
+            # Far node for >100 km coach relation span test.
+            writer.add_node(osmium.osm.mutable.Node(id=30, location=(9.9000, 47.0502), tags={}))
+            # Two contiguous ways forming S1 & S9 corridor, plus a platform way that must be skipped as route line,
+            # and a numbered platform way "19" that must not become a standalone stop.
             writer.add_way(osmium.osm.mutable.Way(id=100, nodes=[n1, n2], tags={"railway": "rail"}))
             writer.add_way(osmium.osm.mutable.Way(id=101, nodes=[n2, n3], tags={"railway": "rail"}))
             writer.add_way(osmium.osm.mutable.Way(id=102, nodes=[n1, n2, n3, n1],
                                                   tags={"railway": "platform", "name": "Gleis 1"}))
+            writer.add_way(osmium.osm.mutable.Way(id=104, nodes=f_nodes,
+                                                  tags={"public_transport": "platform", "name": "19"}))
+            writer.add_way(osmium.osm.mutable.Way(id=105, nodes=[n1, 30], tags={"highway": "motorway"}))
             writer.add_relation(osmium.osm.mutable.Relation(
                 id=200,
                 members=[("n", n1, "stop"), ("n", n3, "stop"), ("w", 102, "platform"), ("w", 100, ""), ("w", 101, "")],
@@ -392,6 +466,11 @@ class ExtractTest(unittest.TestCase):
                 tags={"type": "route", "route": "train", "ref": "S1", "from": "Sursee", "to": "Luzern",
                       "colour": "#00ab4d"}))
             writer.add_relation(osmium.osm.mutable.Relation(
+                id=204,
+                members=[("n", n1, "stop"), ("n", n3, "stop"), ("w", 100, ""), ("w", 101, "")],
+                tags={"type": "route", "route": "train", "ref": "S9", "from": "Luzern", "to": "Lenzburg",
+                      "colour": "#1565c0"}))
+            writer.add_relation(osmium.osm.mutable.Relation(
                 id=202,
                 members=[("n", n4, "platform"), ("n", n5, "platform"), ("w", 100, "")],
                 tags={"type": "route", "route": "bus", "ref": "1", "from": "Kriens", "to": "Ebikon",
@@ -400,6 +479,24 @@ class ExtractTest(unittest.TestCase):
                 id=203,
                 members=[("w", 100, "")],
                 tags={"type": "route", "route": "train", "ref": "OLD", "disused": "yes"}))
+            # Coach routes: one tagged Flixbus, one untagged spanning > 100 km (with stop member to check cleanup),
+            # plus a > 100 km service=regional bus route that must stay.
+            writer.add_relation(osmium.osm.mutable.Relation(
+                id=205,
+                members=[("w", 100, "")],
+                tags={"type": "route", "route": "bus", "ref": "007", "network": "Flixbus"}))
+            writer.add_relation(osmium.osm.mutable.Relation(
+                id=206,
+                members=[("n", n4, "platform"), ("w", 105, "")],
+                tags={"type": "route", "route": "bus", "ref": "999"}))
+            writer.add_relation(osmium.osm.mutable.Relation(
+                id=208,
+                members=[("n", n4, "platform"), ("w", 105, "")],
+                tags={"type": "route", "route": "bus", "ref": "171", "service": "regional", "operator": "PAG"}))
+            writer.add_relation(osmium.osm.mutable.Relation(
+                id=207,
+                members=[("w", 104, "platform"), ("w", 100, ""), ("w", 101, "")],
+                tags={"type": "route", "route": "train", "ref": "S2"}))
         finally:
             writer.close()
 
@@ -414,8 +511,8 @@ class ExtractTest(unittest.TestCase):
             facts1 = transit.build(pbf, "sample", out1)
             facts2 = transit.build(pbf, "sample", out2)
             self.assertEqual(facts1["sha256"], facts2["sha256"])
-            self.assertEqual(facts1["routes"], 3, "disused route 203 skipped")
-            self.assertEqual(facts1["stops"], 5, "two bus_stop nodes deduped + station + halt + closed-way ferry + pt tram")
+            self.assertEqual(facts1["routes"], 6, "disused route 203 and coach routes 205/206 skipped; regional 208 kept")
+            self.assertEqual(facts1["stops"], 5, "two bus_stop nodes deduped + station + halt + closed-way ferry + pt tram; platform 19 skipped")
 
             archive = out1 / "sample.transit.pmtiles"
             # Locate z14 tile around (47.0502, 8.3102)
@@ -437,21 +534,22 @@ class ExtractTest(unittest.TestCase):
             self.assertEqual(props["from"], "Luzern")
             self.assertEqual(props["to"], "Luzern Verkehrshaus")
             self.assertEqual(len(parts[0]), 3, "3 vertices from coalesced 2 ways")
-            # Routes JSON holds both S1 relations
+            # Routes JSON holds one representative per distinct ref (200 for S1, 207 for S2, 204 for S9).
             parsed_routes = json.loads(props["routes"])
-            self.assertEqual([r[0] for r in parsed_routes], [200, 201])
+            self.assertEqual([r[0] for r in parsed_routes], [200, 207, 204])
 
             bus_feats = [f for f in routes if f[1]["mode"] == "bus"]
-            self.assertEqual(len(bus_feats), 1)
-            self.assertEqual(bus_feats[0][1]["colour"], "#0000FF")
+            self.assertEqual(len(bus_feats), 2)
+            bus_w100 = next(f for f in bus_feats if f[1]["ref"] == "1")
+            self.assertEqual(bus_w100[1]["colour"], "#0000FF")
 
             stop_names = sorted(s[1]["name"] for s in stops)
             self.assertEqual(stop_names, ["Bahnhof Tram", "Luzern", "Luzern Quai", "Luzern Verkehrshaus", "Luzern, Bahnhof"])
             ferry_stop = next(s[1] for s in stops if s[1]["name"] == "Luzern Quai")
             self.assertEqual((ferry_stop["osm_type"], ferry_stop["mode"]), (transit.WAY, "ferry"))
             bus_stop = next(s[1] for s in stops if s[1]["name"] == "Luzern, Bahnhof")
-            self.assertEqual(bus_stop["refs"], "1")
-            self.assertEqual(bus_stop["rel_ids"], "202")
+            self.assertEqual(bus_stop["refs"], "1, 171")
+            self.assertEqual(bus_stop["rel_ids"], "202,208")
             self.assertTrue(archive.exists())
 
     def test_cli_build_transit_end_to_end(self):
@@ -471,7 +569,7 @@ class ExtractTest(unittest.TestCase):
             self.assertTrue(archive.exists())
             checked = transit.check(archive, "switzerland")
             self.assertGreater(checked["tiles"], 1)
-            self.assertEqual(checked["routes"], 3)
+            self.assertEqual(checked["routes"], 6)
 
     def test_missing_timestamp_fails_as_pack_error(self):
         import osmium

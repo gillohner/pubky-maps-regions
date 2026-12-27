@@ -12,9 +12,9 @@ Each tile holds two layers:
   `refs`, `colour` (normalized `#RRGGBB` when set), `minzoom`, `rel_id`, `name`, `from`, `to`,
   `operator` and (when multiple routes share the segment) compact `routes` JSON.
 - `transit_stops` (`Point`): named stops (`railway=station|halt|tram_stop|subway_entrance`,
-  `highway=bus_stop`, `amenity=ferry_terminal`, and modal `public_transport=station|platform`),
-  deduplicated per `(normalized name, mode)` within 150 m, carrying `osm_type`, `osm_id`, `name`,
-  `mode`, `rank`, `minzoom`, `refs` and `rel_ids`.
+  `highway=bus_stop`, `amenity=ferry_terminal|bus_station`, and modal
+  `public_transport=station|platform`), deduplicated per `(normalized name, mode)` within 150 m,
+  carrying `osm_type`, `osm_id`, `name`, `mode`, `rank`, `minzoom`, `refs` and `rel_ids`.
 
 Only `read_extract` needs pyosmium; MVT encoding, tiling and PMTiles writing use the Python
 standard library alone.
@@ -51,6 +51,24 @@ NODE, WAY, RELATION = search.NODE, search.WAY, search.RELATION
 ROUTE_MODES = ("train", "subway", "light_rail", "monorail", "tram", "ferry", "trolleybus", "bus")
 MODE_PRIORITY = {mode: index for index, mode in enumerate(ROUTE_MODES)}
 
+_COACH_SERVICES = frozenset(("long_distance", "international", "coach"))
+_COACH_BRAND_RE = re.compile(
+    r"\b(?:flixbus|blablacar\s+bus|blablabus|ouibus|id\s*bus|eurolines|isilines|isilinies|"
+    r"megabus|regiojet|student\s+agency|lufthansa\s+express\s+bus|(?:db\s+)?ic[- ]bus|"
+    r"ecolines|sindbad|itabus|marino\s*bus|scottish\s+citylink)\b",
+    re.IGNORECASE,
+)
+_NATIONAL_EXACT = re.compile(r"^national\s+express(?:\s+(?:coach(?:es)?|airport))?$", re.IGNORECASE)
+_COACH_MAX_SPAN_KM = 100.0
+_PLATFORM_LABEL = re.compile(
+    r"^(?:"
+    r"(?:\d+[a-z]?|[a-z])(?:\s*[;/,\-–&]\s*(?:\d+[a-z]?|[a-z]))*"
+    r"|(?:(?:east|west|north|south)bound\s+)?(?:platforms?|gleis(?:e)?|quais?|kante|steige?|bahnsteig(?:e)?|"
+    r"tracks?|bays?|stands?|voies?|binari[oa]?|peron(?:y)?|sp[åo]r)\s+"
+    r"(?:\d+[a-z]?|[a-z])(?:\s*[;/,\-–&]\s*(?:\d+[a-z]?|[a-z]))*"
+    r")$",
+    re.IGNORECASE,
+)
 _HIGH_SPEED_PREFIX = re.compile(r"^(?:ICE|TGV|EC|IC|IR|RJ|RJX|EN|NJ|AVE|THA|EST|FX)\b", re.IGNORECASE)
 _STOP_ROLES = frozenset(("stop", "stop_exit_only", "stop_entry_only", "platform",
                          "platform_exit_only", "platform_entry_only"))
@@ -167,10 +185,60 @@ def _ref_sort_key(ref: str) -> tuple:
     return tuple(parts)
 
 
-def stop_kind_of(tags: dict[str, str], route_modes: set[str] | None = None) -> tuple[str, int, int] | None:
+def is_coach_bus(tags: dict[str, str]) -> bool:
+    """Returns True when a `route=bus` relation is a long-distance coach by `service` or brand."""
+    for token in tags.get("service", "").split(";"):
+        if token.strip().lower() in _COACH_SERVICES:
+            return True
+    for key in ("network", "operator"):
+        raw = tags.get(key, "")
+        for part in raw.split(";"):
+            token = part.strip()
+            if not token:
+                continue
+            if _COACH_BRAND_RE.search(token) or _NATIONAL_EXACT.fullmatch(token):
+                return True
+    return False
+
+
+def _route_span_km(way_ids: list[int], ways: dict[int, array]) -> float:
+    min_lat = min_lon = 2_000_000_000
+    max_lat = max_lon = -2_000_000_000
+    has_pt = False
+    for wid in way_ids:
+        pts = ways.get(wid)
+        if pts is None:
+            continue
+        for i in range(0, len(pts), 2):
+            lat, lon = pts[i], pts[i + 1]
+            if lat < min_lat:
+                min_lat = lat
+            if lat > max_lat:
+                max_lat = lat
+            if lon < min_lon:
+                min_lon = lon
+            if lon > max_lon:
+                max_lon = lon
+            has_pt = True
+    if not has_pt:
+        return 0.0
+    cos_lat = max(0.01, math.cos(math.radians(((min_lat + max_lat) * 0.5) / 1e7)))
+    dlat_km = (max_lat - min_lat) / 1e7 * 111.32
+    dlon_km = (max_lon - min_lon) / 1e7 * 111.32 * cos_lat
+    return math.hypot(dlat_km, dlon_km)
+
+
+def stop_kind_of(
+    tags: dict[str, str],
+    route_modes: set[str] | None = None,
+    name: str | None = None,
+) -> tuple[str, int, int] | None:
     """(mode, kind_priority, base_rank) for a stop element, or None when not a transit stop.
 
-    Lower `kind_priority` wins when deduplicating stops with the same normalized name and mode.
+    Lower `kind_priority` wins when deduplicating stops with the same normalized name and mode:
+    primary OSM stop elements (`railway=station|halt`, `amenity=ferry_terminal|bus_station`,
+    `railway=tram_stop`, `highway=bus_stop`) before `public_transport=station|platform`, and
+    entrances last. Numbered/labelled standalone `public_transport=platform` items are skipped.
     """
     if _is_inactive(tags):
         return None
@@ -193,18 +261,23 @@ def stop_kind_of(tags: dict[str, str], route_modes: set[str] | None = None) -> t
         return "rail", 1, 2
     if amenity == "ferry_terminal":
         return "ferry", 2, 1
-    if railway == "subway_entrance":
-        return "subway", 3, 2
+    if amenity == "bus_station":
+        return "bus", 3, 2
     if railway == "tram_stop":
         return "tram", 4, 2
     if highway == "bus_stop":
         return "bus", 5, 3
     if pt in ("station", "platform"):
+        plat_name = name if name is not None else tags.get("name")
+        if pt == "platform" and plat_name is not None and _PLATFORM_LABEL.fullmatch(plat_name.strip()):
+            return None
         mode = _mode_from_pt_tags(tags, route_modes)
         if mode is not None:
             prio = 6 if pt == "station" else 7
             rank = 2 if pt == "station" else 3
             return mode, prio, rank
+    if railway == "subway_entrance":
+        return "subway", 8, 2
     return None
 
 
@@ -717,6 +790,8 @@ def read_extract(pbf: Path) -> dict:
         mode = tags.get("route", "").strip().lower()
         if mode not in MODE_PRIORITY or _is_inactive(tags):
             continue
+        if mode == "bus" and is_coach_bus(tags):
+            continue
         ref = search.clean(tags.get("ref"), 32) or ""
         name = search.clean(tags.get("name"), 120) or ""
         from_stop = search.clean(tags.get("from"), 80) or ""
@@ -735,6 +810,8 @@ def read_extract(pbf: Path) -> dict:
             "operator": operator,
             "colour": colour,
             "minzoom": minzoom,
+            "service": tags.get("service", "").strip().lower(),
+            "way_ids": [],
             "stop_refs": [],
         }
         seen_ways: set[int] = set()
@@ -750,6 +827,7 @@ def read_extract(pbf: Path) -> dict:
                 elif member.ref not in seen_ways:
                     seen_ways.add(member.ref)
                     way_routes[member.ref].append(rel.id)
+                    routes[rel.id]["way_ids"].append(member.ref)
             elif member.type == "n":
                 if (role in _STOP_ROLES or role == "" or role.startswith("platform")
                         or role.startswith("stop")) and member.ref not in seen_nodes:
@@ -769,6 +847,30 @@ def read_extract(pbf: Path) -> dict:
             if pts is not None:
                 ways[item.id] = pts
 
+    # Drop untagged long-distance bus coach routes spanning > 100 km (unless explicitly regional).
+    dropped_bus_rels = {
+        rid for rid, route in routes.items()
+        if route["mode"] == "bus"
+        and route["service"] != "regional"
+        and _route_span_km(route["way_ids"], ways) > _COACH_MAX_SPAN_KM
+    }
+    for route in routes.values():
+        del route["service"]
+        del route["way_ids"]
+    if dropped_bus_rels:
+        for rid in dropped_bus_rels:
+            del routes[rid]
+        for mapping in (way_routes, node_routes, stop_way_routes):
+            for key_id in list(mapping):
+                kept_rids = [rid for rid in mapping[key_id] if rid not in dropped_bus_rels]
+                if kept_rids:
+                    mapping[key_id] = kept_rids
+                else:
+                    del mapping[key_id]
+        for wid in list(ways):
+            if wid not in way_routes:
+                del ways[wid]
+
     # Pass 3: transit stops (nodes and closed-way stations/platforms).
     stops: list[dict] = []
     stop_filter = osmium.filter.TagFilter(
@@ -778,6 +880,7 @@ def read_extract(pbf: Path) -> dict:
         ("railway", "subway_entrance"),
         ("highway", "bus_stop"),
         ("amenity", "ferry_terminal"),
+        ("amenity", "bus_station"),
         ("public_transport", "station"),
         ("public_transport", "platform"),
     )
@@ -798,7 +901,7 @@ def read_extract(pbf: Path) -> dict:
                 continue
             rel_ids = node_routes.get(item.id, [])
             rmodes = {routes[rid]["mode"] for rid in rel_ids}
-            kind = stop_kind_of(tags, rmodes)
+            kind = stop_kind_of(tags, rmodes, name=name)
             if kind is None:
                 continue
             osm_type, osm_id, lat_e7, lon_e7 = NODE, item.id, loc.y, loc.x
@@ -810,7 +913,7 @@ def read_extract(pbf: Path) -> dict:
                 continue
             rel_ids = stop_way_routes.get(item.id, [])
             rmodes = {routes[rid]["mode"] for rid in rel_ids}
-            kind = stop_kind_of(tags, rmodes)
+            kind = stop_kind_of(tags, rmodes, name=name)
             if kind is None:
                 continue
             osm_type, osm_id = WAY, item.id
@@ -933,16 +1036,14 @@ def _segment_spec(mode: str, rel_ids: list[int], routes: dict[int, dict]) -> tup
     refs: list[str] = []
     seen_refs: set[str] = set()
     distinct_routes: list[dict] = []
-    extra_routes: list[dict] = []
     for r in serving:
         ref = r["ref"]
         if ref:
-            if ref not in seen_refs:
-                seen_refs.add(ref)
+            key = ref.strip().lower()
+            if key not in seen_refs:
+                seen_refs.add(key)
                 refs.append(ref)
                 distinct_routes.append(r)
-            else:
-                extra_routes.append(r)
         else:
             distinct_routes.append(r)
     refs_str = ", ".join(refs)
@@ -952,8 +1053,8 @@ def _segment_spec(mode: str, rel_ids: list[int], routes: dict[int, dict]) -> tup
     colour = next((r["colour"] for r in serving if r["colour"]), "")
     minzoom = min(r["minzoom"] for r in serving)
     routes_json = ""
-    if len(serving) > 1:
-        chosen = (distinct_routes + extra_routes)[:_MAX_ROUTES_PER_SEGMENT]
+    if len(distinct_routes) > 1:
+        chosen = distinct_routes[:_MAX_ROUTES_PER_SEGMENT]
         compact = [[r["rel_id"], r["ref"], r["from"], r["to"], r["colour"]] for r in chosen]
         routes_json = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
     return (
@@ -1307,6 +1408,6 @@ def build(pbf: Path, region_id: str, out_dir: Path, bbox: tuple[float, float, fl
 __all__ = [
     "FORMAT", "KIND", "MAX_FILE_BYTES", "MAX_ZOOM", "MIN_ZOOM", "NAME", "PYOSMIUM", "ROUTE_MODES", "SCHEMA",
     "build", "build_tiles", "check", "coalesce_lines", "deduplicate_stops", "encode_layer", "encode_tile",
-    "file_name", "normalize_colour", "project", "read_extract", "route_minzoom", "simplify_line",
+    "file_name", "is_coach_bus", "normalize_colour", "project", "read_extract", "route_minzoom", "simplify_line",
     "stop_kind_of", "stop_minzoom", "tile_id", "write", "write_pmtiles",
 ]
