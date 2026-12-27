@@ -167,6 +167,22 @@ class BuildTest(unittest.TestCase):
         self.assertIn("Overture places: unmatched Overture Maps places (pubky-maps-overture 1, release 2026-12-16", body)
         self.assertIn("Overture Maps Foundation (CDLA-Permissive-2.0)", body)
 
+    def test_a_region_with_a_transit_file_names_it_and_describes_it_in_release_notes(self):
+        from regionpacks import release
+
+        listed, built = geofabrik.Index(support.small_index()).selection("europe", None)
+        packs = {r.id: support.region_packs(r.id, search=True, transit=True) for r in built}
+        built_doc = self.with_search(packs)
+        self.assertEqual(built_doc["sources"]["transit"],
+                         {"schema": "pubky-maps-transit@1", "tool": "pyosmium@4.4.0"})
+        swiss = next(r for r in built_doc["regions"] if r["id"] == "switzerland")
+        self.assertEqual(list(swiss["files"]), ["tiles", "search", "transit"])
+        self.assertEqual(manifest.validate(built_doc), [])
+        self.assertEqual(manifest.unsignable(built_doc), [])
+        body = release.describe(built_doc, "planetiler")
+        self.assertIn("Transit: each region's passenger transit lines and stops from the same extract "
+                      "(pubky-maps-transit 1, built with pyosmium 4.4.0), zoom 6 to 14.", body)
+
     def test_regions_of_one_planetiler_build_may_hold_data_of_different_days(self):
         listed, packs = geofabrik.Index(support.small_index()).selection("europe")
         facts = {r.id: support.region_packs(r.id) for r in packs}

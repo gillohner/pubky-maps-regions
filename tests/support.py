@@ -126,6 +126,7 @@ SOURCES = {
     "landcover-vector": ("landcover", {"schema": "versatiles/landcover@1.0", "tool": "versatiles@5.17.1",
                                        "release": "2026-11-02"}, None),
     "search": ("search", {"schema": "pubky-maps-search@1", "tool": "pyosmium@4.4.0"}, "2026-12-12T21:21:21Z"),
+    "transit": ("transit", {"schema": "pubky-maps-transit@1", "tool": "pyosmium@4.4.0"}, "2026-12-12T21:21:21Z"),
     "overture": ("overture", {"schema": "pubky-maps-overture@1", "tool": "duckdb@2.0.1", "release": "2026-12-16"}, None),
 }
 
@@ -140,12 +141,14 @@ def pack_facts(name: str, size: int = 1000, output: str = "openmaptiles", sha: s
 
 
 def region_packs(region_id: str, size: int = 1000, builder: str = "planetiler", search: bool = False,
-                 overture: bool = False) -> dict:
+                 overture: bool = False, transit: bool = False) -> dict:
     stem = region_id.replace("/", "-")
     if builder == "planetiler":
         packs = {"openmaptiles": pack_facts(f"{stem}.openmaptiles.pmtiles", size)}
         if search:
             packs["search"] = pack_facts(f"{stem}.search.db", size // 4 + 1, "search")
+        if transit:
+            packs["transit"] = pack_facts(f"{stem}.transit.pmtiles", size // 10 + 1, "transit")
         if overture:
             packs["overture"] = pack_facts(f"{stem}.overture.db", size // 8 + 1, "overture")
         return packs
@@ -302,5 +305,32 @@ def fake_overture(region_id: str, out_dir: Path, release: str = "2026-12-16.0") 
                    duplicate_websites=frozenset(), duplicate_points=frozenset())
     facts = overture.check(path, region_id)
     facts["matched"] = 0
+    facts["seconds"] = 0.1
+    return facts
+
+
+def fake_transit(extract: Path, region_id: str, out_dir: Path, bbox=None) -> dict:
+    """A stand-in for transit.build: a real transit PMTiles file of one route and stop, without pyosmium."""
+    from regionpacks import transit
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    assert Path(extract).exists(), "the transit file is built while the extract is still there"
+    path = out_dir / transit.file_name(region_id)
+    read = {
+        "data": OMT_METADATA["planetiler:osm:osmosisreplicationtime"],
+        "routes": {
+            1: {"rel_id": 1, "mode": "train", "ref": "S1", "name": "S1", "from": "A", "to": "B",
+                "operator": "SBB", "colour": "#008800", "minzoom": 8},
+        },
+        "way_routes": {10: [1]},
+        "ways": {10: transit.array("i", [470_000_000, 80_000_000, 470_100_000, 80_100_000])},
+        "stops": [{
+            "osm_type": 0, "osm_id": 1, "name": f"Stop of {region_id}", "nname": f"stop of {region_id}",
+            "mode": "rail", "prio": 0, "rank": 1, "lat": 470_000_000, "lon": 80_000_000, "rel_ids": [1],
+        }],
+    }
+    transit.write(path, region_id, read, bbox=bbox)
+    facts = transit.check(path, region_id)
     facts["seconds"] = 0.1
     return facts

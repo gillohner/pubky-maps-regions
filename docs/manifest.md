@@ -154,6 +154,7 @@ Every file of a kind in the manifest was made by the same tool from the same bui
   | `tiles` | The map: PMTiles 3, gzip, vector tiles in `sources.tiles.schema`, zoom 0 to 14. Always there. |
   | `landcover` | The land cover: PMTiles 3, gzip, zoom 0 to 10. Only from the VersaTiles builder; the OpenMapTiles schema has land cover in `tiles`. |
   | `search` | [The search file](search.md): an SQLite database of the region's named places, addresses and place details, built from the region's extract. Only from the Planetiler builder. Every region of a build has one, or none has. |
+  | `transit` | [The transit pack](transit.md): PMTiles 3, gzip, vector tiles of passenger public transport routes and stops, zoom 6 to 14, built from the region's extract. Only from the Planetiler builder. |
   | `overture` | [The Overture places file](overture.md): an SQLite database of open Overture Maps places inside the region that do not match OpenStreetMap's search file. |
 
   A later build may add kinds, such as routing data, each with its entry in `sources`. A kind a

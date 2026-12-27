@@ -14,7 +14,7 @@ the app see the build.
 | Made from | the region's OpenStreetMap extract from Geofabrik, downloaded once | VersaTiles' planet files, read over HTTP range requests |
 | Built with | [Planetiler](https://github.com/onthegomap/planetiler) 0.11.2 | `versatiles convert` and `pmtiles extract` |
 | Schema | OpenMapTiles, as the app's online map | Shortbread |
-| Files per region | `<region>.openmaptiles.pmtiles` (zoom 0 to 14), `<region>.search.db` ([the search file](search.md)) and `<region>.overture.db` ([the Overture places file](overture.md)) | `<region>.osm-vector.pmtiles` (0 to 14) and `<region>.landcover-vector.pmtiles` (0 to 10) |
+| Files per region | `<region>.openmaptiles.pmtiles` (zoom 0 to 14), `<region>.search.db` ([the search file](search.md)), `<region>.transit.pmtiles` ([the transit pack](transit.md)) and `<region>.overture.db` ([the Overture places file](overture.md)) | `<region>.osm-vector.pmtiles` (0 to 14) and `<region>.landcover-vector.pmtiles` (0 to 10) |
 | Data | Geofabrik's extract of the day, so every build is new | the planet files' build, rebuilt a few times a year |
 | Release tag | `<date>-<continent>` | `<date>-<continent>-versatiles` |
 
@@ -65,7 +65,7 @@ The workflow [`build.yml`](../.github/workflows/build.yml) has three kinds of jo
       Geofabrik's MD5 sum (read once more if the sum is of the next day's extract). Planetiler then
       builds the tiles that touch the region's polygon, offline. Then
       [pyosmium](https://osmcode.org/pyosmium/) reads the same extract once more for the region's
-      [search file](search.md), DuckDB 2.0.1 builds `<region>.overture.db` from the Overture parts
+      [search file](search.md) and [transit pack](transit.md), DuckDB 2.0.1 builds `<region>.overture.db` from the Overture parts
       overlapping the region's box against `<region>.search.db` and `overture-dups.json`, and the
       extract is deleted.
       With VersaTiles, for each of the two tile sets: `versatiles convert --bbox … --compress gzip`
@@ -73,12 +73,14 @@ The workflow [`build.yml`](../.github/workflows/build.yml) has three kinds of jo
       `pmtiles extract --region` keeps the tiles that touch the polygon.
    2. The pack is checked: PMTiles 3, gzip tiles and directories, vector tiles, zoom 0 to 14
       (land cover: 0 to 10), at least one tile, and **under 2 GiB**, the limit for a release file.
-      A pack that fails a check fails its region loudly and is not uploaded. The search file and
-      Overture places file are checked too: SQLite databases of their format's application id and
-      version, not in write-ahead mode, for this region, matching their row counts, and under 2 GiB.
-      A region whose search or Overture file fails is not uploaded at all: a region is all of its
-      files. Any failure of the search or Overture build (a damaged extract, a missing GeoParquet
-      read, a full disk) is that region's alone.
+      A pack that fails a check fails its region loudly and is not uploaded. The search file,
+      transit pack and Overture places file are checked too: SQLite databases of their format's
+      application id and version, not in write-ahead mode, for this region, matching their row
+      counts, and under 2 GiB, and the transit pack as PMTiles 3 with gzip MVT
+      `transit_routes`/`transit_stops` layers for zooms 6 to 14 and under 2 GiB.
+      A region whose search, transit or Overture file fails is not uploaded at all: a region is all
+      of its files. Any failure of the search, transit or Overture build (a damaged extract, a
+      missing GeoParquet read, a full disk) is that region's alone.
    3. Each file is hashed, uploaded and deleted, so a runner's disk holds one region at a time.
       When a later file of a region cannot be uploaded, the files uploaded before it are deleted from
       the release again. GitHub answers an upload with the size and SHA-256 it stored; both must
