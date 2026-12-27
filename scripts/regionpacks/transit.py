@@ -80,16 +80,16 @@ _SKIP_WAY_ROLES = frozenset(("platform", "platform_exit_only", "platform_entry_o
 
 _DEDUP_METERS = 150.0
 # A line's stop member that is no stop in the file itself (a stop position on the track, a numbered
-# platform) counts for the stop of the same name, else for one near it, of the first of these modes
-# that has one there.
+# platform) counts for the nearest stop of the same name, else for the nearest stop at all. Stops of
+# the line's own kinds go before the other kinds it can share a stop with.
 _MEMBER_NAMED_METERS = 500.0
 _ENTRANCE_PRIO = 8
 _MEMBER_NEAREST_METERS = {"rail": 300.0, "subway": 300.0, "ferry": 300.0, "tram": 100.0, "bus": 100.0}
 _MEMBER_GRID_DEG = 0.005
-_STOP_MODES = {
-    "train": ("rail", "subway"), "light_rail": ("rail", "tram", "subway"), "monorail": ("rail",),
-    "subway": ("subway", "rail"), "tram": ("tram", "rail"), "ferry": ("ferry",),
-    "trolleybus": ("bus",), "bus": ("bus",),
+_STOP_KINDS = {  # line mode: (its own kinds of stop, other kinds)
+    "train": (("rail",), ("subway",)), "monorail": (("rail",), ()), "light_rail": (("rail", "tram"), ("subway",)),
+    "subway": (("subway",), ("rail",)), "tram": (("tram",), ("rail",)), "ferry": (("ferry",), ()),
+    "trolleybus": (("bus",), ()), "bus": (("bus",), ()),
 }
 _DEDUP_GRID_DEG = 0.002
 _MAX_LAT = 85.05112877980659
@@ -1024,13 +1024,15 @@ def _attach_members(kept: list[dict], members: list[dict], routes: dict[int, dic
             if rid in routes:
                 by_mode[routes[rid]["mode"]][rid] = seq
         for mode, seqs in by_mode.items():
-            wanted = _STOP_MODES[mode]
-            served = [item for item in near if item[3]["mode"] in wanted]
-            candidates = ([item for item in served if member["nname"] and item[3]["nname"] == member["nname"]]
-                          or [item for item in served if item[0] <= _MEMBER_NEAREST_METERS[wanted[0]]])
-            if candidates:
-                # The line's own kind of stop first, then the nearest (`near` is sorted by distance).
-                _add_seqs(min(candidates, key=lambda item: wanted.index(item[3]["mode"]))[3], seqs)
+            own, others = _STOP_KINDS[mode]
+            limit = max(_MEMBER_NEAREST_METERS[kind] for kind in own)
+            named = [item for item in near if member["nname"] and item[3]["nname"] == member["nname"]]
+            close = [item for item in near if item[0] <= min(limit, _MEMBER_NEAREST_METERS[item[3]["mode"]])]
+            # `near` is sorted by distance, so the first match is the nearest.
+            match = next((item[3] for items in (named, close) for kinds in (own, others)
+                          for item in items if item[3]["mode"] in kinds), None)
+            if match is not None:
+                _add_seqs(match, seqs)
 
 
 def deduplicate_stops(stops: list[dict], routes: dict[int, dict], members: list[dict] = ()) -> list[dict]:

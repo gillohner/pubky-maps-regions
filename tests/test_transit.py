@@ -335,21 +335,25 @@ class TransitRulesTest(unittest.TestCase):
         self.assertEqual({key: s["seqs"] for key, s in kept.items()}, {1: {1: 2}, 2: {2: 3}, 3: {3: 0}, 4: {}, 5: {}})
         self.assertEqual((kept[1]["rel_ids_str"], kept[1]["refs"]), ("1", "1"))
 
-    def test_a_tram_platform_beside_a_station_counts_for_the_tram_stop(self):
-        routes = {7: {"rel_id": 7, "mode": "tram", "ref": "7", "name": "", "from": "", "to": "", "operator": "",
-                      "colour": "", "minzoom": 11}}
-
-        def lines_of(tram_metres, station_metres):
-            stops = [{"osm_type": 0, "osm_id": i, "name": name, "nname": name.lower(), "mode": mode, "prio": 0, "rank": 1,
-                      "lat": 470_000_000 + 90 * metres, "lon": 80_000_000, "seqs": {}}
-                     for i, (name, mode, metres) in enumerate((("Bahnhofplatz", "tram", tram_metres),
-                                                               ("Hauptbahnhof", "rail", station_metres)), 1)]
-            kept = transit.deduplicate_stops(stops, routes, [{"nname": "2", "lat": 470_000_000, "lon": 80_000_000, "seqs": {7: 0}}])
+    def test_a_platform_at_an_interchange_counts_for_the_lines_own_kind_of_stop(self):
+        def stops_of(line_mode, *stops, prio=0):
+            routes = {7: {"rel_id": 7, "mode": line_mode, "ref": "7", "name": "", "from": "", "to": "", "operator": "",
+                          "colour": "", "minzoom": 11}}
+            kept = transit.deduplicate_stops(
+                [{"osm_type": 0, "osm_id": i, "name": f"{mode} {metres}", "nname": f"{mode} {metres}", "mode": mode,
+                  "prio": prio, "rank": 1, "lat": 470_000_000 + 90 * metres, "lon": 80_000_000, "seqs": {}}
+                 for i, (mode, metres) in enumerate(stops, 1)],
+                routes, [{"nname": "2", "lat": 470_000_000, "lon": 80_000_000, "seqs": {7: 0}}])
             return [stop["name"] for stop in kept if stop["seqs"]]
 
-        self.assertEqual(lines_of(80, 20), ["Bahnhofplatz"], "its own kind of stop, though the station is nearer")
-        self.assertEqual(lines_of(400, 20), ["Hauptbahnhof"], "a tram stop that is only mapped as a station")
-        self.assertEqual(lines_of(400, 200), [], "a tram's stop is not 200 m away")
+        self.assertEqual(stops_of("tram", ("tram", 80), ("rail", 20)), ["tram 80"], "though the station is nearer")
+        self.assertEqual(stops_of("tram", ("tram", 400), ("rail", 20)), ["rail 20"], "a stop mapped only as a station")
+        self.assertEqual(stops_of("tram", ("rail", 200)), [], "a tram's stop is not 200 m away")
+        self.assertEqual(stops_of("train", ("rail", 280), ("subway", 20)), ["rail 280"])
+        self.assertEqual(stops_of("light_rail", ("tram", 10), ("rail", 290)), ["tram 10"], "both are its own: the nearest")
+        self.assertEqual(stops_of("light_rail", ("tram", 250), ("rail", 290)), ["rail 290"], "a tram stop only within 100 m")
+        self.assertEqual(stops_of("subway", ("subway", 20)), ["subway 20"])
+        self.assertEqual(stops_of("subway", ("subway", 20), prio=8), [], "never an entrance")
 
     def test_high_latitude_east_west_stop_deduplication_within_150m(self):
         # At 60 N, 0.002 deg longitude is ~111 m (so 130 m east-west can land 2 grid cells apart).

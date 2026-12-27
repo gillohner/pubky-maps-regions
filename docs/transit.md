@@ -60,8 +60,8 @@ ways (skipping standalone numbered/labelled `public_transport=platform` items), 
 elements and entrances, nodes before ways, and lowest OSM ID first, while merging the serving
 `rel_ids`, `seqs` and `refs`. Stop members of a line that are no stop here themselves (stop
 positions on the track, numbered platforms) count for the stop of the same name within `500 m`, else
-for the nearest stop of the line's mode (`300 m` for trains, metros and ferries, `100 m` for trams and
-buses).
+for the nearest stop (`300 m` for trains, metros and ferries, `100 m` for trams and buses). Stops of the
+line's own kind go first (a tram platform beside a station counts for the tram stop).
 
 | Field | Type | Value |
 | --- | --- | --- |
