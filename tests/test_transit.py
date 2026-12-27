@@ -187,7 +187,7 @@ class TransitRulesTest(unittest.TestCase):
         self.assertEqual(transit.stop_kind_of({"public_transport": "platform"}, {"bus"}), ("bus", 7, 3))
         self.assertEqual(transit.stop_kind_of({"railway": "subway_entrance"}), ("subway", 8, 2))
         # Standalone numbered/labelled platforms are not stops of their own; named stops are kept.
-        for plat in ("1", "2", "19", "20", "3/4", "Platform 1", "Platforms 1;2", "Eastbound Platform 2", "Steig 1"):
+        for plat in ("1", "2", "19", "20", "3/4", "Westbound", "Platform 1", "Platforms 1;2", "Eastbound Platform 2", "Steig 1"):
             self.assertIsNone(transit.stop_kind_of({"public_transport": "platform"}, {"rail"}, name=plat), plat)
         self.assertEqual(
             transit.stop_kind_of({"public_transport": "platform"}, {"bus"}, name="Quai Philippe Suchard"),
@@ -325,13 +325,14 @@ class TransitRulesTest(unittest.TestCase):
         metre = 90  # 1e-7 degrees of latitude
         kept = {s["osm_id"]: s for s in transit.deduplicate_stops(
             [stop(1, "Sursee", "rail", 470_000_000), stop(2, "Sursee", "bus", 470_000_000 + 50 * metre),
+             {**stop(5, "Side door", "subway", 470_000_000 + 61 * metre), "prio": 8},  # an entrance, never a line's stop
              stop(3, "Bank", "rail", 471_000_000), stop(4, "Monument", "rail", 471_000_000 + 250 * metre)],
             {1: line(1, "train"), 2: line(2, "bus"), 3: line(3, "train")},
             [member("Sursee", 470_000_000 + 400 * metre, {1: 4}),         # stop position, by name
              member("Platform 2", 470_000_000 + 60 * metre, {1: 9, 2: 3}),  # no name: nearest of the line's mode
              member("Bank", 471_000_000 + 200 * metre, {3: 0}),           # the name goes before the nearer Monument
              member("", 471_000_000 + 800 * metre, {3: 1})])}             # nothing near
-        self.assertEqual({key: s["seqs"] for key, s in kept.items()}, {1: {1: 4}, 2: {2: 3}, 3: {3: 0}, 4: {}})
+        self.assertEqual({key: s["seqs"] for key, s in kept.items()}, {1: {1: 4}, 2: {2: 3}, 3: {3: 0}, 4: {}, 5: {}})
         self.assertEqual((kept[1]["rel_ids_str"], kept[1]["refs"]), ("1", "1"))
 
     def test_high_latitude_east_west_stop_deduplication_within_150m(self):

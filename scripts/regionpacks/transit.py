@@ -65,6 +65,7 @@ _COACH_MAX_SPAN_KM = 110.0
 _PLATFORM_LABEL = re.compile(
     r"^(?:"
     r"(?:\d+[a-z]?|[a-z])(?:\s*[;/,\-–&]\s*(?:\d+[a-z]?|[a-z]))*"
+    r"|(?:east|west|north|south)bound"
     r"|(?:(?:east|west|north|south)bound\s+)?(?:platforms?|gleis(?:e)?|quais?|kante|steige?|bahnsteig(?:e)?|"
     r"tracks?|bays?|stands?|voies?|binari[oa]?|peron(?:y)?|sp[åo]r)\s+"
     r"(?:\d+[a-z]?|[a-z])(?:\s*[;/,\-–&]\s*(?:\d+[a-z]?|[a-z]))*"
@@ -81,6 +82,7 @@ _DEDUP_METERS = 150.0
 # A line's stop member that is no stop in the file itself (a stop position on the track, a numbered
 # platform) counts for the stop of the same name, else for the nearest one, of these modes.
 _MEMBER_NAMED_METERS = 500.0
+_ENTRANCE_PRIO = 8
 _MEMBER_NEAREST_METERS = {"rail": 300.0, "subway": 300.0, "ferry": 300.0, "tram": 100.0, "bus": 100.0}
 _MEMBER_GRID_DEG = 0.005
 _STOP_MODES = {
@@ -289,7 +291,7 @@ def stop_kind_of(
             rank = 2 if pt == "station" else 3
             return mode, prio, rank
     if railway == "subway_entrance":
-        return "subway", 8, 2
+        return "subway", _ENTRANCE_PRIO, 2
     return None
 
 
@@ -1000,8 +1002,9 @@ def _attach_members(kept: list[dict], members: list[dict], routes: dict[int, dic
     """Gives each line's stop members without a stop of their own to the stop they belong to."""
     grid: dict[tuple[int, int], list[dict]] = defaultdict(list)
     for stop in kept:
-        grid[(math.floor(stop["lat"] / 1e7 / _MEMBER_GRID_DEG),
-              math.floor(stop["lon"] / 1e7 / _MEMBER_GRID_DEG))].append(stop)
+        if stop["prio"] < _ENTRANCE_PRIO:
+            grid[(math.floor(stop["lat"] / 1e7 / _MEMBER_GRID_DEG),
+                  math.floor(stop["lon"] / 1e7 / _MEMBER_GRID_DEG))].append(stop)
     for member in members:
         lat, lon = member["lat"] / 1e7, member["lon"] / 1e7
         cos_lat = max(0.01, math.cos(math.radians(lat)))
