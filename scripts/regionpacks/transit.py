@@ -14,7 +14,8 @@ Each tile holds two layers:
 - `transit_stops` (`Point`): named stops (`railway=station|halt|tram_stop|subway_entrance`,
   `highway=bus_stop`, `amenity=ferry_terminal|bus_station`, and modal
   `public_transport=station|platform`), deduplicated per `(normalized name, mode)` within 150 m,
-  carrying `osm_type`, `osm_id`, `name`, `mode`, `rank`, `minzoom`, `refs` and `rel_ids`.
+  carrying `osm_type`, `osm_id`, `name`, `mode`, `rank`, `minzoom`, `refs`, `rel_ids` and `seqs`
+  (the stop's position in each of those lines).
 
 Only `read_extract` needs pyosmium; MVT encoding, tiling and PMTiles writing use the Python
 standard library alone.
@@ -55,11 +56,12 @@ _COACH_SERVICES = frozenset(("long_distance", "international", "coach"))
 _COACH_BRAND_RE = re.compile(
     r"\b(?:flixbus|blablacar\s+bus|blablabus|ouibus|id\s*bus|eurolines|isilines|isilinies|"
     r"megabus|regiojet|student\s+agency|lufthansa\s+express\s+bus|(?:db\s+)?ic[- ]bus|"
-    r"ecolines|sindbad|itabus|marino\s*bus|scottish\s+citylink)\b",
+    r"ecolines|sindbad|itabus|marino\s*bus|scottish\s+citylink|"
+    r"alsa\s+coach|deutsche\s+touring|pinkbus|deinbus)\b",
     re.IGNORECASE,
 )
 _NATIONAL_EXACT = re.compile(r"^national\s+express(?:\s+(?:coach(?:es)?|airport))?$", re.IGNORECASE)
-_COACH_MAX_SPAN_KM = 100.0
+_COACH_MAX_SPAN_KM = 110.0
 _PLATFORM_LABEL = re.compile(
     r"^(?:"
     r"(?:\d+[a-z]?|[a-z])(?:\s*[;/,\-–&]\s*(?:\d+[a-z]?|[a-z]))*"
@@ -76,6 +78,16 @@ _SKIP_WAY_ROLES = frozenset(("platform", "platform_exit_only", "platform_entry_o
                              "stop_exit_only", "stop_entry_only"))
 
 _DEDUP_METERS = 150.0
+# A line's stop member that is no stop in the file itself (a stop position on the track, a numbered
+# platform) counts for the stop of the same name, else for the nearest one, of these modes.
+_MEMBER_NAMED_METERS = 500.0
+_MEMBER_NEAREST_METERS = {"rail": 300.0, "subway": 300.0, "ferry": 300.0, "tram": 100.0, "bus": 100.0}
+_MEMBER_GRID_DEG = 0.005
+_STOP_MODES = {
+    "train": ("rail", "subway"), "light_rail": ("rail", "tram", "subway"), "monorail": ("rail",),
+    "subway": ("subway", "rail"), "tram": ("tram", "rail"), "ferry": ("ferry",),
+    "trolleybus": ("bus",), "bus": ("bus",),
+}
 _DEDUP_GRID_DEG = 0.002
 _MAX_LAT = 85.05112877980659
 _MAX_REFS_LEN = 120
@@ -780,8 +792,9 @@ def read_extract(pbf: Path) -> dict:
 
     routes: dict[int, dict] = {}
     way_routes: dict[int, list[int]] = defaultdict(list)
-    node_routes: dict[int, list[int]] = defaultdict(list)
-    stop_way_routes: dict[int, list[int]] = defaultdict(list)
+    # Stop member -> {route relation: position among that relation's stop members}.
+    node_routes: dict[int, dict[int, int]] = defaultdict(dict)
+    stop_way_routes: dict[int, dict[int, int]] = defaultdict(dict)
 
     # Pass 1: route relations only (fast scan at end of PBF).
     rel_filter = osmium.filter.TagFilter(("type", "route"))
@@ -815,24 +828,23 @@ def read_extract(pbf: Path) -> dict:
             "stop_refs": [],
         }
         seen_ways: set[int] = set()
-        seen_nodes: set[int] = set()
-        seen_stop_ways: set[int] = set()
+        seq = 0
         for member in rel.members:
             role = (member.role or "").strip().lower()
             if member.type == "w":
                 if role in _SKIP_WAY_ROLES or role.startswith("platform") or role.startswith("stop"):
-                    if member.ref not in seen_stop_ways:
-                        seen_stop_ways.add(member.ref)
-                        stop_way_routes[member.ref].append(rel.id)
+                    if rel.id not in stop_way_routes[member.ref]:
+                        stop_way_routes[member.ref][rel.id] = seq
+                        seq += 1
                 elif member.ref not in seen_ways:
                     seen_ways.add(member.ref)
                     way_routes[member.ref].append(rel.id)
                     routes[rel.id]["way_ids"].append(member.ref)
             elif member.type == "n":
                 if (role in _STOP_ROLES or role == "" or role.startswith("platform")
-                        or role.startswith("stop")) and member.ref not in seen_nodes:
-                    seen_nodes.add(member.ref)
-                    node_routes[member.ref].append(rel.id)
+                        or role.startswith("stop")) and rel.id not in node_routes[member.ref]:
+                    node_routes[member.ref][rel.id] = seq
+                    seq += 1
                     routes[rel.id]["stop_refs"].append(member.ref)
 
     # Pass 2: ways belonging to route relations.
@@ -847,7 +859,7 @@ def read_extract(pbf: Path) -> dict:
             if pts is not None:
                 ways[item.id] = pts
 
-    # Drop untagged long-distance bus coach routes spanning > 100 km (unless explicitly regional).
+    # Drop untagged long-distance bus coach routes spanning > 110 km (unless explicitly regional).
     dropped_bus_rels = {
         rid for rid, route in routes.items()
         if route["mode"] == "bus"
@@ -860,13 +872,13 @@ def read_extract(pbf: Path) -> dict:
     if dropped_bus_rels:
         for rid in dropped_bus_rels:
             del routes[rid]
-        for mapping in (way_routes, node_routes, stop_way_routes):
-            for key_id in list(mapping):
-                kept_rids = [rid for rid in mapping[key_id] if rid not in dropped_bus_rels]
-                if kept_rids:
-                    mapping[key_id] = kept_rids
-                else:
-                    del mapping[key_id]
+        for wid in list(way_routes):
+            way_routes[wid] = [rid for rid in way_routes[wid] if rid not in dropped_bus_rels]
+            if not way_routes[wid]:
+                del way_routes[wid]
+        for seqs in (*node_routes.values(), *stop_way_routes.values()):
+            for rid in dropped_bus_rels & seqs.keys():
+                del seqs[rid]
         for wid in list(ways):
             if wid not in way_routes:
                 del ways[wid]
@@ -899,8 +911,8 @@ def read_extract(pbf: Path) -> dict:
                 stop_names_by_node[item.id] = name
             else:
                 continue
-            rel_ids = node_routes.get(item.id, [])
-            rmodes = {routes[rid]["mode"] for rid in rel_ids}
+            seqs = node_routes.get(item.id, {})
+            rmodes = {routes[rid]["mode"] for rid in seqs}
             kind = stop_kind_of(tags, rmodes, name=name)
             if kind is None:
                 continue
@@ -911,8 +923,8 @@ def read_extract(pbf: Path) -> dict:
             pts = _way_points(item.nodes)
             if pts is None or pts[0] != pts[-2] or pts[1] != pts[-1]:
                 continue
-            rel_ids = stop_way_routes.get(item.id, [])
-            rmodes = {routes[rid]["mode"] for rid in rel_ids}
+            seqs = stop_way_routes.get(item.id, {})
+            rmodes = {routes[rid]["mode"] for rid in seqs}
             kind = stop_kind_of(tags, rmodes, name=name)
             if kind is None:
                 continue
@@ -931,8 +943,30 @@ def read_extract(pbf: Path) -> dict:
             "rank": rank,
             "lat": lat_e7,
             "lon": lon_e7,
-            "rel_ids": list(dict.fromkeys(rel_ids)),
+            "seqs": dict(seqs),
         })
+
+    # Pass 4: the lines' other stop members, which the file has no stop for.
+    members: list[dict] = []
+    known = {(stop["osm_type"], stop["osm_id"]) for stop in stops}
+    loose_nodes = [nid for nid, seqs in node_routes.items() if seqs and (NODE, nid) not in known]
+    loose_ways = [wid for wid, seqs in stop_way_routes.items() if seqs and (WAY, wid) not in known]
+    if loose_nodes:
+        for item in (osmium.FileProcessor(str(pbf), osmium.osm.osm_entity_bits.NODE)
+                     .with_filter(osmium.filter.IdFilter(loose_nodes))):
+            if item.location.valid():
+                members.append({"nname": search.normalize(item.tags.get("name", "")), "lat": item.location.y,
+                                "lon": item.location.x, "seqs": node_routes[item.id]})
+    if loose_ways:
+        for item in (osmium.FileProcessor(str(pbf))
+                     .with_locations()
+                     .with_filter(osmium.filter.EntityFilter(osmium.osm.WAY))
+                     .with_filter(osmium.filter.IdFilter(loose_ways))):
+            pts = _way_points(item.nodes)
+            if pts is not None:
+                lat_e7, lon_e7 = _centre(pts)
+                members.append({"nname": search.normalize(item.tags.get("name", "")), "lat": lat_e7,
+                                "lon": lon_e7, "seqs": stop_way_routes[item.id]})
 
     # Fill missing `from`/`to` on route relations from first/last named stop member.
     for route in routes.values():
@@ -951,13 +985,57 @@ def read_extract(pbf: Path) -> dict:
         "way_routes": dict(way_routes),
         "ways": ways,
         "stops": stops,
+        "members": members,
     }
 
 
 # Deduplication and tile rendering
 
-def deduplicate_stops(stops: list[dict], routes: dict[int, dict]) -> list[dict]:
-    """Merges stops sharing `(normalized name, mode)` within 150 m, keeping the primary OSM stop."""
+def _add_seqs(stop: dict, seqs: dict[int, int]) -> None:
+    for rid, seq in seqs.items():
+        stop["seqs"][rid] = min(seq, stop["seqs"].get(rid, seq))
+
+
+def _attach_members(kept: list[dict], members: list[dict], routes: dict[int, dict]) -> None:
+    """Gives each line's stop members without a stop of their own to the stop they belong to."""
+    grid: dict[tuple[int, int], list[dict]] = defaultdict(list)
+    for stop in kept:
+        grid[(math.floor(stop["lat"] / 1e7 / _MEMBER_GRID_DEG),
+              math.floor(stop["lon"] / 1e7 / _MEMBER_GRID_DEG))].append(stop)
+    for member in members:
+        lat, lon = member["lat"] / 1e7, member["lon"] / 1e7
+        cos_lat = max(0.01, math.cos(math.radians(lat)))
+        cy, cx = math.floor(lat / _MEMBER_GRID_DEG), math.floor(lon / _MEMBER_GRID_DEG)
+        dx_max = math.ceil(_MEMBER_NAMED_METERS / (_MEMBER_GRID_DEG * search.METERS_PER_DEGREE * cos_lat))
+        near = []
+        for dy in (-1, 0, 1):
+            for dx in range(-dx_max, dx_max + 1):
+                for stop in grid.get((cy + dy, cx + dx), ()):
+                    metres = math.hypot(lat - stop["lat"] / 1e7, (lon - stop["lon"] / 1e7) * cos_lat) * search.METERS_PER_DEGREE
+                    if metres <= _MEMBER_NAMED_METERS:
+                        near.append((metres, stop["osm_type"], stop["osm_id"], stop))
+        near.sort(key=lambda item: item[:3])
+        by_mode: dict[str, dict[int, int]] = defaultdict(dict)
+        for rid, seq in member["seqs"].items():
+            if rid in routes:
+                by_mode[routes[rid]["mode"]][rid] = seq
+        for mode, seqs in by_mode.items():
+            wanted = _STOP_MODES[mode]
+            named = [item for item in near if member["nname"] and item[3]["nname"] == member["nname"] and item[3]["mode"] in wanted]
+            if named:
+                _add_seqs(min(named, key=lambda item: wanted.index(item[3]["mode"]))[3], seqs)
+                continue
+            nearest = next((item for item in near
+                            if item[3]["mode"] in wanted and item[0] <= _MEMBER_NEAREST_METERS[item[3]["mode"]]), None)
+            if nearest is not None:
+                _add_seqs(nearest[3], seqs)
+
+
+def deduplicate_stops(stops: list[dict], routes: dict[int, dict], members: list[dict] = ()) -> list[dict]:
+    """Merges stops sharing `(normalized name, mode)` within 150 m, keeping the primary OSM stop.
+
+    `members` are the lines' stop members that are no stops themselves; their lines go to the stop they belong to.
+    """
     if not stops:
         return []
     ordered = sorted(stops, key=lambda s: (s["prio"], s["osm_type"], s["osm_id"]))
@@ -988,18 +1066,18 @@ def deduplicate_stops(stops: list[dict], routes: dict[int, dict]) -> list[dict]:
             if match is not None:
                 break
         if match is not None:
-            for rid in stop["rel_ids"]:
-                if rid not in match["rel_ids"]:
-                    match["rel_ids"].append(rid)
+            _add_seqs(match, stop["seqs"])
         else:
             copy = dict(stop)
-            copy["rel_ids"] = list(stop["rel_ids"])
+            copy["seqs"] = dict(stop["seqs"])
             kept.append(copy)
             grid[(nname, mode, cy, cx)].append(copy)
 
+    _attach_members(kept, members, routes)
+
     # Enrich kept stops with sorted refs and final rank/minzoom.
     for stop in kept:
-        serving = [routes[rid] for rid in stop["rel_ids"] if rid in routes]
+        serving = [routes[rid] for rid in stop["seqs"] if rid in routes]
         serving.sort(key=lambda r: (MODE_PRIORITY[r["mode"]], _ref_sort_key(r["ref"]), r["rel_id"]))
         refs: list[str] = []
         seen_refs: set[str] = set()
@@ -1022,7 +1100,9 @@ def deduplicate_stops(stops: list[dict], routes: dict[int, dict]) -> list[dict]:
         stop["rank"] = rank
         stop["minzoom"] = stop_minzoom(stop["mode"], rank)
         stop["refs"] = refs_str
-        stop["rel_ids_str"] = ",".join(str(r["rel_id"]) for r in serving[:_MAX_ROUTES_PER_SEGMENT])
+        # Every line, not the first few: a line's stop list misses the stops that leave it out.
+        stop["rel_ids_str"] = ",".join(str(r["rel_id"]) for r in serving)
+        stop["seqs_str"] = ",".join(str(stop["seqs"][r["rel_id"]]) for r in serving)
 
     kept.sort(key=lambda s: (s["minzoom"], s["rank"], s["osm_type"], s["osm_id"]))
     return kept
@@ -1123,7 +1203,7 @@ def build_tiles(read: dict, bbox: tuple[float, float, float, float] | None = Non
     routes: dict[int, dict] = read["routes"]
     way_routes: dict[int, list[int]] = read["way_routes"]
     ways: dict[int, array] = read["ways"]
-    kept_stops = deduplicate_stops(read["stops"], routes)
+    kept_stops = deduplicate_stops(read["stops"], routes, read.get("members", ()))
     bounds = _bounds_from(ways, kept_stops, bbox)
 
     # Pre-project all needed ways into Web Mercator unit coordinates once.
@@ -1228,6 +1308,7 @@ def build_tiles(read: dict, bbox: tuple[float, float, float, float] | None = Non
                 "minzoom": stop["minzoom"],
                 "refs": stop["refs"],
                 "rel_ids": stop["rel_ids_str"],
+                "seqs": stop["seqs_str"],
             }
             fid = (stop["osm_id"] << 2) | stop["osm_type"]
             stop_buckets[(tx, ty)].append((fid, 1, props, _encode_point_geom(px, py)))
@@ -1326,6 +1407,7 @@ def write(path: Path, region_id: str, read: dict, bbox: tuple[float, float, floa
                     "minzoom": "Number",
                     "refs": "String",
                     "rel_ids": "String",
+                    "seqs": "String",
                 },
             },
         ],

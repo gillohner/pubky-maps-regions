@@ -207,11 +207,21 @@ class TransitRulesTest(unittest.TestCase):
             {"route": "bus", "network": "Megabus"},
             {"route": "bus", "network": "National Express", "operator": "National Express"},
             {"route": "bus", "operator": "RegioJet"},
+            {"route": "bus", "operator": "Pinkbus"},
+            {"route": "bus", "operator": "DeinBus.de"},
+            {"route": "bus", "operator": "Deutsche Touring"},
+            {"route": "bus", "operator": "Alsa Coach"},
+            {"route": "bus", "operator": "Student Agency"},
+            {"route": "bus", "operator": "Lufthansa Express Bus"},
+            {"route": "bus", "operator": "Ecolines"},
+            {"route": "bus", "operator": "Scottish Citylink"},
         ):
             self.assertTrue(transit.is_coach_bus(tags), tags)
 
         for tags in (
             {"route": "bus", "operator": "National Express West Midlands", "network": "TfWM", "ref": "50"},
+            {"route": "bus", "operator": "ALSA", "ref": "1"},
+            {"route": "bus", "operator": "Local Touring", "ref": "2"},
             {"route": "bus", "operator": "PAG", "ref": "171"},
             {"route": "bus", "operator": "VBL", "network": "Passepartout", "ref": "1"},
             {"route": "bus", "network": "TrawsCymru", "service": "regional", "ref": "T1"},
@@ -223,7 +233,7 @@ class TransitRulesTest(unittest.TestCase):
             mode, prio, rank = transit.stop_kind_of(tags, mode_hint or set(), name=name)
             return {
                 "osm_type": osm_type, "osm_id": osm_id, "name": name, "nname": transit.search.normalize(name),
-                "mode": mode, "prio": prio, "rank": rank, "lat": 473_779_000, "lon": 85_403_000, "rel_ids": [1],
+                "mode": mode, "prio": prio, "rank": rank, "lat": 473_779_000, "lon": 85_403_000, "seqs": {1: 0},
             }
 
         # Zürich HB: railway=station node/1236383343 beats public_transport=station way/1420729449
@@ -263,16 +273,16 @@ class TransitRulesTest(unittest.TestCase):
         }
         stops = [
             {"osm_type": 0, "osm_id": 10, "name": "Bahnhof", "nname": "bahnhof", "mode": "bus", "prio": 5,
-             "rank": 3, "lat": 470_000_000, "lon": 80_000_000, "rel_ids": [1, 2, 3]},
+             "rank": 3, "lat": 470_000_000, "lon": 80_000_000, "seqs": {1: 0, 2: 0, 3: 0}},
             # 30 m away with same name & mode -> merges into #10, combining lines 4..6
             {"osm_type": 0, "osm_id": 11, "name": "Bahnhof", "nname": "bahnhof", "mode": "bus", "prio": 5,
-             "rank": 3, "lat": 470_002_500, "lon": 80_000_000, "rel_ids": [4, 5, 6]},
+             "rank": 3, "lat": 470_002_500, "lon": 80_000_000, "seqs": {4: 0, 5: 0, 6: 0}},
             # Same name as rail station -> stays separate
             {"osm_type": 0, "osm_id": 12, "name": "Bahnhof", "nname": "bahnhof", "mode": "rail", "prio": 0,
-             "rank": 1, "lat": 470_000_200, "lon": 80_000_200, "rel_ids": []},
+             "rank": 1, "lat": 470_000_200, "lon": 80_000_200, "seqs": {}},
             # > 150 m away with same name -> stays separate
             {"osm_type": 0, "osm_id": 13, "name": "Bahnhof", "nname": "bahnhof", "mode": "bus", "prio": 5,
-             "rank": 3, "lat": 470_020_000, "lon": 80_000_000, "rel_ids": [1]},
+             "rank": 3, "lat": 470_020_000, "lon": 80_000_000, "seqs": {1: 0}},
         ]
         deduped = transit.deduplicate_stops(stops, routes)
         self.assertEqual(len(deduped), 3)
@@ -284,13 +294,53 @@ class TransitRulesTest(unittest.TestCase):
         self.assertEqual(bus_hub["refs"], "1, 2, 3, 4, 5, 6")
         self.assertEqual((bus_far["rank"], bus_far["minzoom"]), (3, 13))
 
+    def test_stop_keeps_every_line_and_its_first_position_in_each(self):
+        routes = {
+            i: {"rel_id": i, "mode": "bus", "ref": str(i), "name": "", "from": "", "to": "", "operator": "",
+                "colour": "", "minzoom": 13}
+            for i in range(1, 13)
+        }
+        here = {"name": "Bahnhof", "nname": "bahnhof", "mode": "bus", "prio": 5, "rank": 3,
+                "lat": 470_000_000, "lon": 80_000_000, "osm_type": 0}
+        stop, = transit.deduplicate_stops([
+            {**here, "osm_id": 10, "seqs": {i: 20 + i for i in range(1, 9)}},
+            # The other platform: lines 9 to 12, and line 3, a ring that starts here.
+            {**here, "osm_id": 11, "seqs": {3: 0, **{i: i for i in range(9, 13)}}},
+        ], routes)
+        self.assertEqual(stop["rel_ids_str"], "1,2,3,4,5,6,7,8,9,10,11,12")
+        self.assertEqual(stop["seqs_str"], "21,22,0,24,25,26,27,28,9,10,11,12")
+
+    def test_stop_members_without_a_stop_count_for_the_station_they_belong_to(self):
+        def line(rid, mode):
+            return {"rel_id": rid, "mode": mode, "ref": str(rid), "name": "", "from": "", "to": "", "operator": "",
+                    "colour": "", "minzoom": 8}
+
+        def stop(osm_id, name, mode, lat):
+            return {"osm_type": 0, "osm_id": osm_id, "name": name, "nname": transit.search.normalize(name), "mode": mode,
+                    "prio": 0, "rank": 1, "lat": lat, "lon": 80_000_000, "seqs": {}}
+
+        def member(name, lat, seqs):
+            return {"nname": transit.search.normalize(name), "lat": lat, "lon": 80_000_000, "seqs": seqs}
+
+        metre = 90  # 1e-7 degrees of latitude
+        kept = {s["osm_id"]: s for s in transit.deduplicate_stops(
+            [stop(1, "Sursee", "rail", 470_000_000), stop(2, "Sursee", "bus", 470_000_000 + 50 * metre),
+             stop(3, "Bank", "rail", 471_000_000), stop(4, "Monument", "rail", 471_000_000 + 250 * metre)],
+            {1: line(1, "train"), 2: line(2, "bus"), 3: line(3, "train")},
+            [member("Sursee", 470_000_000 + 400 * metre, {1: 4}),         # stop position, by name
+             member("Platform 2", 470_000_000 + 60 * metre, {1: 9, 2: 3}),  # no name: nearest of the line's mode
+             member("Bank", 471_000_000 + 200 * metre, {3: 0}),           # the name goes before the nearer Monument
+             member("", 471_000_000 + 800 * metre, {3: 1})])}             # nothing near
+        self.assertEqual({key: s["seqs"] for key, s in kept.items()}, {1: {1: 4}, 2: {2: 3}, 3: {3: 0}, 4: {}})
+        self.assertEqual((kept[1]["rel_ids_str"], kept[1]["refs"]), ("1", "1"))
+
     def test_high_latitude_east_west_stop_deduplication_within_150m(self):
         # At 60 N, 0.002 deg longitude is ~111 m (so 130 m east-west can land 2 grid cells apart).
         stops = [
             {"osm_type": 0, "osm_id": 1, "name": "Centralen", "nname": "centralen", "mode": "bus", "prio": 5,
-             "rank": 3, "lat": 600_000_000, "lon": 100_000_000, "rel_ids": []},
+             "rank": 3, "lat": 600_000_000, "lon": 100_000_000, "seqs": {}},
             {"osm_type": 0, "osm_id": 2, "name": "Centralen", "nname": "centralen", "mode": "bus", "prio": 5,
-             "rank": 3, "lat": 600_000_000, "lon": 100_023_000, "rel_ids": []},  # ~128 m east
+             "rank": 3, "lat": 600_000_000, "lon": 100_023_000, "seqs": {}},  # ~128 m east
         ]
         deduped = transit.deduplicate_stops(stops, {})
         self.assertEqual(len(deduped), 1)
@@ -340,7 +390,7 @@ class TransitRulesTest(unittest.TestCase):
             },
             "stops": [{
                 "osm_type": 0, "osm_id": 99, "name": "Edge Station", "nname": "edge station",
-                "mode": "rail", "prio": 0, "rank": 1, "lat": lat_e7, "lon": lon_e7, "rel_ids": [],
+                "mode": "rail", "prio": 0, "rank": 1, "lat": lat_e7, "lon": lon_e7, "seqs": {},
             }],
         }
         tiles, _, _ = transit.build_tiles(read)
@@ -444,7 +494,7 @@ class ExtractTest(unittest.TestCase):
             writer.add_node(osmium.osm.mutable.Node(
                 id=20, location=(8.3120, 47.0515),
                 tags={"public_transport": "station", "tram": "yes", "name": "Bahnhof Tram"}))
-            # Far node for >100 km coach relation span test.
+            # Far node for >110 km coach relation span test.
             writer.add_node(osmium.osm.mutable.Node(id=30, location=(9.9000, 47.0502), tags={}))
             # Two contiguous ways forming S1 & S9 corridor, plus a platform way that must be skipped as route line,
             # and a numbered platform way "19" that must not become a standalone stop.
@@ -479,8 +529,8 @@ class ExtractTest(unittest.TestCase):
                 id=203,
                 members=[("w", 100, "")],
                 tags={"type": "route", "route": "train", "ref": "OLD", "disused": "yes"}))
-            # Coach routes: one tagged Flixbus, one untagged spanning > 100 km (with stop member to check cleanup),
-            # plus a > 100 km service=regional bus route that must stay.
+            # Coach routes: one tagged Flixbus, one untagged spanning > 110 km (with stop member to check cleanup),
+            # plus a > 110 km service=regional bus route that must stay.
             writer.add_relation(osmium.osm.mutable.Relation(
                 id=205,
                 members=[("w", 100, "")],
@@ -549,7 +599,9 @@ class ExtractTest(unittest.TestCase):
             self.assertEqual((ferry_stop["osm_type"], ferry_stop["mode"]), (transit.WAY, "ferry"))
             bus_stop = next(s[1] for s in stops if s[1]["name"] == "Luzern, Bahnhof")
             self.assertEqual(bus_stop["refs"], "1, 171")
-            self.assertEqual(bus_stop["rel_ids"], "202,208")
+            self.assertEqual((bus_stop["rel_ids"], bus_stop["seqs"]), ("202,208", "0,0"))
+            halt = next(s[1] for s in stops if s[1]["name"] == "Luzern Verkehrshaus")
+            self.assertEqual((halt["rel_ids"], halt["seqs"]), ("200,201,204", "1,1,1"), "second stop member of each line")
             self.assertTrue(archive.exists())
 
     def test_cli_build_transit_end_to_end(self):
@@ -570,6 +622,35 @@ class ExtractTest(unittest.TestCase):
             checked = transit.check(archive, "switzerland")
             self.assertGreater(checked["tiles"], 1)
             self.assertEqual(checked["routes"], 6)
+
+    def test_span_threshold_keeps_107km_interurban_bus_and_drops_120km_coach(self):
+        import osmium
+
+        with tempfile.TemporaryDirectory() as folder:
+            pbf = Path(folder) / "span.osm.pbf"
+            header = osmium.io.Header()
+            header.set("osmosis_replication_timestamp", "2026-12-25T21:21:35Z")
+            writer = osmium.SimpleWriter(str(pbf), header=header)
+            try:
+                writer.add_node(osmium.osm.mutable.Node(id=1, location=(8.3102, 47.0502), tags={}))
+                # ~106.9 km east at lat 47.0502
+                writer.add_node(osmium.osm.mutable.Node(id=2, location=(9.7200, 47.0502), tags={}))
+                # ~120.6 km east at lat 47.0502
+                writer.add_node(osmium.osm.mutable.Node(id=3, location=(9.9000, 47.0502), tags={}))
+                writer.add_way(osmium.osm.mutable.Way(id=10, nodes=[1, 2], tags={"highway": "primary"}))
+                writer.add_way(osmium.osm.mutable.Way(id=11, nodes=[1, 3], tags={"highway": "motorway"}))
+                writer.add_relation(osmium.osm.mutable.Relation(
+                    id=100, members=[("w", 10, "")],
+                    tags={"type": "route", "route": "bus", "ref": "A", "network": "Excel"}))
+                writer.add_relation(osmium.osm.mutable.Relation(
+                    id=101, members=[("w", 11, "")],
+                    tags={"type": "route", "route": "bus", "ref": "Falcon"}))
+            finally:
+                writer.close()
+
+            read = transit.read_extract(pbf)
+            self.assertEqual(sorted(read["routes"]), [100])
+            self.assertEqual(read["routes"][100]["ref"], "A")
 
     def test_missing_timestamp_fails_as_pack_error(self):
         import osmium

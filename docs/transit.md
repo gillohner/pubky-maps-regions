@@ -27,7 +27,7 @@ Built from OpenStreetMap `type=route` relations whose `route` tag is one of `tra
 `light_rail`, `monorail`, `tram`, `ferry`, `trolleybus` or `bus` (skipping `disused`, `abandoned`,
 `construction` and `proposed` relations, `platform` and `stop` member ways, and long-distance
 `route=bus` coaches identified by `service=long_distance|international|coach`, coach brand in
-`network`/`operator`, or a member-way span above `100 km` unless `service=regional`).
+`network`/`operator`, or a member-way span above `110 km` unless `service=regional`).
 
 | Mode | `minzoom` | Notes |
 | --- | ---: | --- |
@@ -58,7 +58,10 @@ Built from named `railway=station|halt|tram_stop|subway_entrance`, `highway=bus_
 ways (skipping standalone numbered/labelled `public_transport=platform` items), deduplicated per
 `(normalized name, mode)` within `150 m` keeping primary stop tags before `public_transport`
 elements and entrances, nodes before ways, and lowest OSM ID first, while merging the serving
-`rel_ids` and `refs`.
+`rel_ids`, `seqs` and `refs`. Stop members of a line that are no stop here themselves (stop
+positions on the track, numbered platforms) count for the stop of the same name within `500 m`, else
+for the nearest stop of the line's mode (`300 m` for trains, metros and ferries, `100 m` for trams and
+buses).
 
 | Field | Type | Value |
 | --- | --- | --- |
@@ -67,7 +70,8 @@ elements and entrances, nodes before ways, and lowest OSM ID first, while mergin
 | `mode` | String | `rail`, `subway`, `tram`, `ferry` or `bus` |
 | `rank`, `minzoom` | Number | `1` (`z10`) stations (`railway=station`), subway stations, ferry terminals, or non-bus stops with >= 5 lines; `2` (`z12`) halts, `amenity=bus_station`, tram stops, subway entrances, `public_transport=station`, non-bus stops with >= 2 lines, or bus hubs with >= 4 lines; `3` (`z13`) other bus stops |
 | `refs` | String | Comma-separated sorted line numbers serving the stop |
-| `rel_ids` | String | Comma-separated OSM relation IDs (up to 8) |
+| `rel_ids` | String | Comma-separated OSM relation IDs of every line that serves the stop |
+| `seqs` | String | The stop's position in each line of `rel_ids`, same order: its index among the relation's stop and platform members (the first one when the line passes twice). Sort by it to list a line's stops |
 
 ## Build one yourself
 
