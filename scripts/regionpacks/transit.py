@@ -80,7 +80,8 @@ _SKIP_WAY_ROLES = frozenset(("platform", "platform_exit_only", "platform_entry_o
 
 _DEDUP_METERS = 150.0
 # A line's stop member that is no stop in the file itself (a stop position on the track, a numbered
-# platform) counts for the stop of the same name, else for the nearest one, of these modes.
+# platform) counts for the stop of the same name, else for one near it, of the first of these modes
+# that has one there.
 _MEMBER_NAMED_METERS = 500.0
 _ENTRANCE_PRIO = 8
 _MEMBER_NEAREST_METERS = {"rail": 300.0, "subway": 300.0, "ferry": 300.0, "tram": 100.0, "bus": 100.0}
@@ -1024,14 +1025,12 @@ def _attach_members(kept: list[dict], members: list[dict], routes: dict[int, dic
                 by_mode[routes[rid]["mode"]][rid] = seq
         for mode, seqs in by_mode.items():
             wanted = _STOP_MODES[mode]
-            named = [item for item in near if member["nname"] and item[3]["nname"] == member["nname"] and item[3]["mode"] in wanted]
-            if named:
-                _add_seqs(min(named, key=lambda item: wanted.index(item[3]["mode"]))[3], seqs)
-                continue
-            nearest = next((item for item in near
-                            if item[3]["mode"] in wanted and item[0] <= _MEMBER_NEAREST_METERS[item[3]["mode"]]), None)
-            if nearest is not None:
-                _add_seqs(nearest[3], seqs)
+            served = [item for item in near if item[3]["mode"] in wanted]
+            candidates = ([item for item in served if member["nname"] and item[3]["nname"] == member["nname"]]
+                          or [item for item in served if item[0] <= _MEMBER_NEAREST_METERS[wanted[0]]])
+            if candidates:
+                # The line's own kind of stop first, then the nearest (`near` is sorted by distance).
+                _add_seqs(min(candidates, key=lambda item: wanted.index(item[3]["mode"]))[3], seqs)
 
 
 def deduplicate_stops(stops: list[dict], routes: dict[int, dict], members: list[dict] = ()) -> list[dict]:
