@@ -327,7 +327,7 @@ def fake_transit(extract: Path, region_id: str, out_dir: Path, bbox=None) -> dic
         "ways": {10: transit.array("i", [470_000_000, 80_000_000, 470_100_000, 80_100_000])},
         "stops": [{
             "osm_type": 0, "osm_id": 1, "name": f"Stop of {region_id}", "nname": f"stop of {region_id}",
-            "mode": "rail", "prio": 0, "rank": 1, "lat": 470_000_000, "lon": 80_000_000, "rel_ids": [1],
+            "mode": "rail", "prio": 0, "rank": 1, "lat": 470_000_000, "lon": 80_000_000, "seqs": {1: 0},
         }],
     }
     transit.write(path, region_id, read, bbox=bbox)
