@@ -147,6 +147,12 @@ class GitHub:
         status, release = self.request("GET", url, expect=(200, 404))
         return release if status == 200 else None
 
+    def latest_release(self) -> dict | None:
+        """The release GitHub calls latest: the newest published one marked so; None when there is none.
+        The app's default manifest address (releases/latest/download/regions.json) is its file."""
+        status, release = self.request("GET", f"{API}/repos/{self.repo}/releases/latest", expect=(200, 404))
+        return release if status == 200 else None
+
     def recent_releases(self) -> list[dict]:
         """The newest releases of the repository, at most 30."""
         _, releases = self.request("GET", f"{API}/repos/{self.repo}/releases?per_page=30")

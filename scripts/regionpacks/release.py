@@ -103,26 +103,57 @@ def upload(github: GitHub, release: dict, path: Path, sha256: str | None = None,
     return asset
 
 
+def published_assets(github: GitHub) -> Callable[[str], list[dict] | None]:
+    """The files of a published release by its tag, for `compare`; None for a tag whose release is
+    missing, a pre-release, a draft or a test build. Each release is asked once."""
+    asked: dict[str, list[dict] | None] = {}
+
+    def assets_of(tag: str) -> list[dict] | None:
+        if tag not in asked:
+            found = github.release_by_tag(tag)
+            usable = found is not None and not found.get("prerelease") and not found.get("draft") and not is_test(found)
+            asked[tag] = github.assets(found["id"]) if usable else None
+        return asked[tag]
+
+    return assets_of
+
+
 def compare(manifest: dict, assets: list[dict], repo: str, tag: str,
-            hash_url: Callable[[str], tuple[int, str]]) -> tuple[list[str], list[str]]:
+            hash_url: Callable[[str], tuple[int, str]],
+            other: Callable[[str], list[dict] | None] | None = None) -> tuple[list[str], list[str]]:
     """Compares a manifest with the files of its release: (what is wrong, what else was noticed).
 
     Each file the manifest names must be a file of the release, at the release's address, with the
     manifest's size and SHA-256. The SHA-256 is the one GitHub computed when the file was uploaded
     (`digest`). For a file without one, the file is read from its address and hashed here.
+
+    With `other` (a tag -> the files of that published release of `repo`, see published_assets), a
+    file may also be one of another published release of the repository: the files of the
+    continents carried from the latest published manifest. It is compared with that release's file.
     """
     problems: list[str] = []
     notes: list[str] = []
     by_name = {asset.get("name"): asset for asset in assets}
     named: set[str] = set()
-    hashed = 0
+    hashed = carried = 0
     for where, entry in manifests.files_of(manifest):
         name = manifests.file_name(entry["url"])
-        named.add(name)
-        if entry["url"] != manifests.release_url(repo, tag, name):
+        found = manifests.release_of(entry["url"])
+        if entry["url"] == manifests.release_url(repo, tag, name):
+            named.add(name)
+            asset = by_name.get(name)
+        elif (other is not None and found is not None and found[0] == repo and found[1] != tag
+              and entry["url"] == manifests.release_url(repo, found[1], name)):
+            files = other(found[1])
+            if files is None:
+                problems.append(f"{where}: {entry['url']} is a file of release {found[1]}, which is not a published "
+                                "release of the region packs")
+                continue
+            asset = next((item for item in files if item.get("name") == name), None)
+            carried += 1
+        else:
             problems.append(f"{where}: {entry['url']} is not a file of release {tag} of {repo}")
             continue
-        asset = by_name.get(name)
         if asset is None:
             problems.append(f"{where}: the release has no file {name}")
             continue
@@ -143,6 +174,8 @@ def compare(manifest: dict, assets: list[dict], repo: str, tag: str,
             problems.append(f"{where}: {name} has SHA-256 {stored} in the release, {entry['sha256']} in the manifest")
     if hashed:
         notes.append(f"{hashed} files had no SHA-256 from GitHub and were downloaded and hashed")
+    if carried:
+        notes.append(f"{carried} files are in earlier published releases (other continents) and were compared there")
     extra = sorted(name for name in by_name
                    if name not in named and name not in (manifests.UNSIGNED_NAME, manifests.SIGNED_NAME))
     if extra:
@@ -164,11 +197,15 @@ def totals(manifest: dict) -> dict:
     }
 
 
-def describe(manifest: dict, builder: str) -> str:
-    """The release's text once its manifest is written; true before and after signing."""
+def describe(manifest: dict, builder: str, carried=None) -> str:
+    """The release's text once its manifest is written; true before and after signing.
+
+    carried: the continents taken over from the latest published manifest (carry.Carried), if any.
+    """
     numbers = totals(manifest)
     tiles = manifest["sources"]["tiles"]
-    dates = sorted(region["data"][:10] for region in manifest["regions"] if "files" in region)
+    others = {region["id"] for region in carried.regions} if carried else set()
+    dates = sorted(region["data"][:10] for region in manifest["regions"] if "files" in region and region["id"] not in others)
     data = dates[0] if dates[0] == dates[-1] else f"{dates[0]} to {dates[-1]}"
     world = manifest["world"]["sources"]["tiles"]
     if tiles["schema"].startswith("openmaptiles@"):
@@ -203,6 +240,9 @@ def describe(manifest: dict, builder: str) -> str:
         f"- {numbers['regions']} regions, {numbers['files']} files, {numbers['bytes'] / 1e9:.2f} GB; "
         f"the largest is `{numbers['largest']['file']}` ({numbers['largest']['bytes'] / 1e6:.1f} MB).\n"
         + made +
+        (f"- Also lists {', '.join(carried.continents)} as release {carried.tag}'s manifest does "
+         f"({sum(1 for region in carried.regions if 'files' in region)} regions), each file in the release that holds "
+         f"it ({', '.join(carried.releases)}).\n" if carried and carried.regions else "") +
         f"- World, zoom 0 to {manifest['world']['maxzoom']}: VersaTiles `osm-vector` and `landcover-vector` built "
         f"{world.get('release', '?')} ({world['schema']}).\n"
         f"- Region boundaries: Geofabrik's index of {manifest['sources']['boundaries']['release']}.\n\n"

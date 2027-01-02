@@ -47,6 +47,9 @@ class Release:
         self.hashed = []
         self.sizes = {a["browser_download_url"]: (a["size"], a["digest"][7:] if a["digest"] else None) for a in self.assets}
         self.by_url = {}
+        self.others: dict[str, tuple[dict, list[dict]]] = {}  # other releases: tag -> (release, files)
+        self.latest: str | None = None  # the tag GitHub calls latest
+        self.served: dict[str, bytes] = {}  # other addresses github.fetch answers
 
     def patches(self):
         outer = self
@@ -58,12 +61,19 @@ class Release:
 
             def release_by_tag(self, tag):
                 found = {"id": 1, "tag_name": tag, "prerelease": True, "name": outer.name}
-                return found if tag == support.TAG else None
+                return found if tag == support.TAG else outer.others.get(tag, (None,))[0]
+
+            def latest_release(self):
+                return self.release_by_tag(outer.latest) if outer.latest else None
 
             def assets(self, release_id):
-                return outer.assets + [outer.unsigned]
+                if release_id == 1:
+                    return outer.assets + [outer.unsigned]
+                return next(files for found, files in outer.others.values() if found["id"] == release_id)
 
         def fetch(url, **_):
+            if url in outer.served:
+                return outer.served[url]
             assert url == outer.unsigned["browser_download_url"], url
             return outer.raw
 
@@ -118,6 +128,50 @@ class SignVerifyTest(unittest.TestCase):
         code, printed = run(verify_manifest, self.out, "--public-key", self.public_file)
         self.assertEqual(code, 0, printed)
         self.assertIn("the signature and the format are right", printed)
+
+    def asia(self, release, published=True, carried=True):
+        """Asia's release, published and the latest, with its signed manifest; with `carried`, the
+        manifest to sign lists Asia as that manifest does (a Europe build that carried it)."""
+        import test_carry
+
+        asia = test_carry.asia_manifest()
+        url = manifest.release_url(support.REPO, test_carry.ASIA_TAG, manifest.SIGNED_NAME)
+        release.served[url] = manifest.envelope(manifest.serialize(asia), bytes(64)).encode()
+        files = [a for a in support.assets_of(asia) if a["name"] == "us-california.openmaptiles.pmtiles"]
+        files.append({"id": 77, "name": manifest.SIGNED_NAME, "state": "uploaded", "browser_download_url": url})
+        found = {"id": 2, "tag_name": test_carry.ASIA_TAG, "prerelease": not published, "draft": False,
+                 "name": f"Region packs {test_carry.ASIA_TAG}"}
+        release.others[test_carry.ASIA_TAG] = (found, files)
+        release.latest = test_carry.ASIA_TAG if published else None
+        if carried:
+            document = support.built_manifest()
+            document["regions"] += asia["regions"]
+            own = Release(document)
+            release.raw, release.unsigned = own.raw, own.unsigned
+        return release
+
+    def test_a_carried_continent_is_signed_only_from_a_published_release(self):
+        code, printed = self.sign("--public-key", self.public_file, release=self.asia(Release(self.document)))
+        self.assertEqual(code, 0, printed)
+        self.assertIn("1 files are in earlier published releases (other continents) and were compared there", printed)
+        self.out.unlink()
+        code, printed = self.sign("--public-key", self.public_file,
+                                  release=self.asia(Release(self.document), published=False))
+        self.assertIn("which is not a published release of the region packs", printed)
+        self.assertFalse(self.out.exists())
+
+    def test_a_manifest_that_would_hide_the_latest_continent_is_not_signed(self):
+        # Europe's build finished (carrying nothing) before Asia's release was published.
+        late = self.asia(Release(self.document), carried=False)
+        code, printed = self.sign("--public-key", self.public_file, release=late)
+        self.assertIn("Asia of release 2026-12-20-asia, the latest, is not in this manifest as it is there", printed)
+        self.assertIn("would hide continents the app lists now; nothing was signed", str(code))
+        self.assertFalse(self.out.exists())
+        code, printed = self.sign("--public-key", self.public_file, "--allow-dropped", release=late)
+        self.assertEqual(code, 0, printed)
+        code, printed = self.sign("--rehearsal", release=late)
+        self.assertEqual(code, 0, printed)
+        self.assertIn("sign_manifest: note: Asia of release 2026-12-20-asia", printed)
 
     def test_nothing_of_the_key_is_printed(self):
         _, printed = self.sign("--public-key", self.public_file)

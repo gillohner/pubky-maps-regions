@@ -129,9 +129,12 @@ app accepts a downloaded file only with this size and SHA-256, wherever it came 
 | `<kind>.tool` | What made the files, with its version, such as `planetiler@0.11.2`. |
 | `<kind>.release` | When the source the files were cut or built from was released (VersaTiles' planet files and Overture Maps releases). |
 | `tiles.inputs` | With Planetiler: the inputs besides each region's extract, with their sizes and SHA-256. For people; the app ignores it. |
-| `boundaries.release` | The day the index of regions was fetched from Geofabrik. |
+| `boundaries.release` | The day the index of regions was fetched from Geofabrik, for the build's own regions. A carried continent's polygons are those of its own build's index. |
 
-Every file of a kind in the manifest was made by the same tool from the same build of its source.
+`sources` describes the build that wrote the manifest. Every file of a kind in the manifest has the
+same schema. The files of one build were made by the same tool from the same build of their
+source; a continent carried from an earlier build (see [Versions](#versions)) may be of an older
+tool or source release, which that build's release names.
 
 ### Regions
 
@@ -196,8 +199,11 @@ The world can be in another schema than the regions: today it is cut from VersaT
 - **`id`s stay.** A region keeps its id across builds as long as Geofabrik keeps it. When Geofabrik
   splits or renames a region, the old id is gone from the next manifest and the app offers the new
   regions for the place.
-- **Addresses are per build.** Each build's files live under that build's release, and the manifest
-  of a build names only its own files. A published release is not changed afterwards.
+- **Addresses are per build.** Each build's files live under that build's release. A manifest names
+  its own build's files and, for the other continents it carried from the latest published manifest,
+  the files of the published releases that hold them ([Several continents](pipeline.md#several-continents)).
+  A published release is not changed afterwards, and is not deleted while the latest manifest names
+  its files.
 
 ## Check a manifest
 

@@ -13,7 +13,8 @@ The manifest is a file or an https address.
 --unsigned    the file is the bare manifest, as a build writes it; only the format is checked.
 --files       a folder of downloaded files (a mirror): each file found there by its name must have
               the manifest's size and SHA-256. With --all-files, every file must be there.
---release     compare the manifest with the files of this GitHub release, as sign_manifest.py does.
+--release     compare the manifest with the files of this GitHub release, as sign_manifest.py does
+              (a carried continent's files with those of their own published release).
 
 Ends with an error when a check fails.
 """
@@ -103,7 +104,8 @@ def main() -> None:
             target = hub.release_by_tag(tag)
             if target is None:
                 sys.exit(f"verify_manifest: {args.repo} has no release {tag}")
-            found, notes = release.compare(parsed, hub.assets(target["id"]), args.repo, tag, github.hash_url)
+            found, notes = release.compare(parsed, hub.assets(target["id"]), args.repo, tag, github.hash_url,
+                                           release.published_assets(hub))
             problems += found
             for note in notes:
                 print(f"verify_manifest: note: {note}")

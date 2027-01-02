@@ -86,12 +86,13 @@ The workflow [`build.yml`](../.github/workflows/build.yml) has three kinds of jo
       the release again. GitHub answers an upload with the size and SHA-256 it stored; both must
       match the local file.
 3. **finish** (`scripts/build_finish.py`)
-   - Checks the release as `plan` did, then cuts the world pack (zoom 0 to 6) and writes the
-     boundaries file.
+   - Checks the release as `plan` did. A full build reads the latest published manifest and takes
+     over its other continents ([Several continents](#several-continents)). Then it cuts the world
+     pack (zoom 0 to 6) and writes the boundaries file.
    - Writes `regions.unsigned.json`. Every planned region must have its packs, and all packs of a
      kind must come from the same tool and, with VersaTiles, the same build of the planet file.
-   - Compares the manifest with the release's files (name, size, SHA-256), uploads it, and writes
-     the release's text.
+   - Compares the manifest with the release's files (name, size, SHA-256), and each carried file
+     with the published release that holds it, uploads it, and writes the release's text.
    - Reads the manifest back from the release and checks it (`scripts/verify_manifest.py`).
    - Rehearses the signing with a key made for this run only: `scripts/sign_manifest.py --rehearsal`
      against the real release, then `scripts/verify_manifest.py` on the result. The key and the
@@ -167,6 +168,7 @@ job.
   | `regions` | A test build: only these region ids, comma-separated | all regions |
   | `tag` | The release's tag | `<date>-<continent>`, with `regions`: `<date>-<continent>-test` |
   | `builder` | `planetiler` or `versatiles` (see [The two builders](#the-two-builders)) | `planetiler` |
+  | `carry` | `latest`: also list the other continents of the latest published manifest; `none`: only this build's regions (see [Several continents](#several-continents)) | `latest` |
 
   A test build of two regions:
 
@@ -181,6 +183,45 @@ job.
 Only one build of a continent runs at a time; a second one waits. GitHub keeps one waiting run per
 continent, so a third one started meanwhile cancels the waiting second. `continent` must be a region
 without a parent in Geofabrik's index. To build a part of a continent, name its regions.
+
+## Several continents
+
+The app reads one manifest: `regions.json` of the latest published release. A build cuts one
+continent. So that this one manifest lists every continent built so far, a full build carries the
+other continents of the latest published manifest into its own:
+
+- Their regions go into the new manifest as the latest one has them, after the build's own. Their
+  files stay where they are: each file's address is in the published release that holds it.
+- Their polygons go into the new boundaries file. The latest boundaries file is downloaded and must
+  have the size and SHA-256 its manifest names.
+- The continent the build cuts is not carried: its new regions replace the old ones.
+- `finish` refuses, and uploads no manifest, when a region would be listed twice, or when a carried
+  continent's files of a kind the build also makes have another schema (`openmaptiles@3.16.0`
+  beside `shortbread@1.1`, say): the app reads one schema for each kind of file. Build that
+  continent again first, or start the build with `carry` `none`.
+- A carried file must be a file of a published release of this repository with the manifest's size
+  and SHA-256: `finish`, `sign_manifest.py` and `verify_manifest.py --release` compare it there. A
+  pre-release, a draft or a test build is refused.
+- A test build and a build with `carry` `none` list only their own regions. `carry` `none` drops
+  every other continent from the app once the build is published.
+- A latest release without a signed `regions.json` fails a full build: carrying nothing would drop
+  every other continent from this manifest and each later one.
+- A region Geofabrik moves into the continent being built from another one is listed twice and
+  refused. Build the other continent again first (it then leaves the region out), or use `carry`
+  `none` and build the other continents again afterwards.
+- The app asks a server of its list for a file by its name beside the list's `regions.json` first,
+  then at the file's address. Beside `releases/latest/download/regions.json` are only the latest
+  build's own files, so for a carried file that first ask answers 404 and the app takes the
+  address. A mirror still holds every file the manifest names.
+
+So a continent is added once: build it (`-f continent=north-america`), then sign and publish its
+release. It becomes the latest release and lists Europe too. The monthly build of Europe then
+carries the other continents on. Only the continent a build cuts gets new data: the others keep
+the data of their last build (each region's `data` says how old).
+
+**Never delete, unpublish or change a release whose files the latest manifest names.** Phones would
+fail to download those regions, and the next build would refuse to carry them. An older release
+can go once no published manifest names its files.
 
 ## Sign and publish a build
 
@@ -197,9 +238,14 @@ Do this on the machine that holds the app's update-feed key. You need `python3` 
 
    The command downloads `regions.unsigned.json` from the release and compares every file it names
    with the release: the file must be part of this release, at this release's address, with the
-   manifest's size and SHA-256. Then it signs and writes `regions.json` into the current folder.
-   When anything differs, it signs nothing and says what differs. It also signs nothing when the
-   manifest has a top-level name a build does not write, or when the release is a test build.
+   manifest's size and SHA-256; a carried continent's file must be so part of the published release
+   its address names. Then it compares the manifest with the latest published one: every continent
+   the build did not cut must be in it as the latest manifest has it, or publishing it would hide
+   that continent (a build carries what was latest when its `finish` ran: run that job again;
+   `--allow-dropped` signs anyway, for a build that is meant to leave continents out). Then it signs
+   and writes `regions.json` into the current folder. When anything differs, it signs nothing and
+   says what differs. It also signs nothing when the manifest has a top-level name a build does not
+   write, or when the release is a test build.
 
 2. Upload the signed manifest and publish the release:
 
@@ -215,8 +261,8 @@ Do this on the machine that holds the app's update-feed key. You need `python3` 
 
 The SHA-256 the command compares with is the one GitHub computed when the file was uploaded (the
 `digest` of a release file in GitHub's API). The build has already compared that value with the
-file it cut. So a signed manifest says: these are the sizes and hashes of the files this release
-serves. For a file GitHub gives no `digest` for, the command downloads the file and hashes it
+file it cut. So a signed manifest says: these are the sizes and hashes of the files this release,
+and for carried continents the published releases it names, serve. For a file GitHub gives no `digest` for, the command downloads the file and hashes it
 itself.
 
 The command does not prove that a pack's tiles are right: it signs what the build made. The build's
