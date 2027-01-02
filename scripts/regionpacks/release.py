@@ -10,7 +10,7 @@ from .github import GitHub, GitHubError, digest_sha256
 from .tools import sha256_of
 
 # Tags name a build: "2026-12-13-europe". They are part of every file's address.
-TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+TAG = manifests.RELEASE_TAG
 
 # The line of a release's text that names the builder its packs come from.
 BUILDER_LINE = re.compile(r"(?m)^Builder: ([a-z]+)\r?$")
@@ -32,7 +32,7 @@ def builder_of(release: dict) -> str:
 
 
 def check_tag(tag: str) -> str:
-    if not TAG.fullmatch(tag) or tag in ("latest",):
+    if not manifests.is_usable_tag(tag):
         raise GitHubError(f"not a usable release tag: {tag!r} (letters, digits, '.', '_' and '-')")
     return tag
 
@@ -109,9 +109,12 @@ def published_assets(github: GitHub) -> Callable[[str], list[dict] | None]:
     asked: dict[str, list[dict] | None] = {}
 
     def assets_of(tag: str) -> list[dict] | None:
+        if not manifests.is_usable_tag(tag):
+            return None
         if tag not in asked:
             found = github.release_by_tag(tag)
-            usable = found is not None and not found.get("prerelease") and not found.get("draft") and not is_test(found)
+            usable = (isinstance(found, dict) and found.get("tag_name") == tag
+                      and not found.get("prerelease") and not found.get("draft") and not is_test(found))
             asked[tag] = github.assets(found["id"]) if usable else None
         return asked[tag]
 
@@ -128,50 +131,68 @@ def compare(manifest: dict, assets: list[dict], repo: str, tag: str,
     (`digest`). For a file without one, the file is read from its address and hashed here.
 
     With `other` (a tag -> the files of that published release of `repo`, see published_assets), a
-    file may also be one of another published release of the repository: the files of the
-    continents carried from the latest published manifest. It is compared with that release's file.
+    carried region's files may also be in another published release of the repository: the continents
+    carried from the latest published manifest. Boundaries, world files, and all files of one region
+    still come from one release.
     """
     problems: list[str] = []
     notes: list[str] = []
     by_name = {asset.get("name"): asset for asset in assets}
     named: set[str] = set()
     hashed = carried = 0
-    for where, entry in manifests.files_of(manifest):
+
+    def check_entry(where: str, entry: dict, allow_other: bool, region_tags: set[str] | None = None) -> None:
+        nonlocal hashed, carried
         name = manifests.file_name(entry["url"])
         found = manifests.release_of(entry["url"])
         if entry["url"] == manifests.release_url(repo, tag, name):
             named.add(name)
+            if region_tags is not None:
+                region_tags.add(tag)
             asset = by_name.get(name)
-        elif (other is not None and found is not None and found[0] == repo and found[1] != tag
+        elif (allow_other and other is not None and found is not None and found[0] == repo and found[1] != tag
               and entry["url"] == manifests.release_url(repo, found[1], name)):
+            if region_tags is not None:
+                region_tags.add(found[1])
             files = other(found[1])
             if files is None:
                 problems.append(f"{where}: {entry['url']} is a file of release {found[1]}, which is not a published "
                                 "release of the region packs")
-                continue
+                return
             asset = next((item for item in files if item.get("name") == name), None)
             carried += 1
         else:
             problems.append(f"{where}: {entry['url']} is not a file of release {tag} of {repo}")
-            continue
+            return
         if asset is None:
             problems.append(f"{where}: the release has no file {name}")
-            continue
+            return
         if asset.get("state") != "uploaded":
             problems.append(f"{where}: {name} is not fully uploaded (state {asset.get('state')})")
-            continue
+            return
         if asset.get("size") != entry["size"]:
             problems.append(f"{where}: {name} is {asset.get('size')} bytes in the release, {entry['size']} in the manifest")
-            continue
+            return
         stored = digest_sha256(asset)
         if stored is None:
             size, stored = hash_url(entry["url"])
             hashed += 1
             if size != entry["size"]:
                 problems.append(f"{where}: {name} downloads as {size} bytes, {entry['size']} in the manifest")
-                continue
+                return
         if stored != entry["sha256"]:
             problems.append(f"{where}: {name} has SHA-256 {stored} in the release, {entry['sha256']} in the manifest")
+
+    check_entry("boundaries", manifest["boundaries"], allow_other=False)
+    for kind, entry in manifest["world"]["files"].items():
+        check_entry(f"world {kind}", entry, allow_other=False)
+    for region in manifest["regions"]:
+        region_tags: set[str] = set()
+        for kind, entry in region.get("files", {}).items():
+            check_entry(f"{region['id']} {kind}", entry, allow_other=True, region_tags=region_tags)
+        if len(region_tags) > 1:
+            problems.append(f"{region['id']}: its files come from different releases ({', '.join(sorted(region_tags))})")
+
     if hashed:
         notes.append(f"{hashed} files had no SHA-256 from GitHub and were downloaded and hashed")
     if carried:

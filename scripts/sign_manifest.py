@@ -12,11 +12,13 @@ Usage: sign_manifest.py --key <Ed25519 private key, PEM> --release <tag>
    carried from the latest published manifest must be so a file of the published release it names
    (never a pre-release or a test build). The SHA-256 is the one GitHub computed when the file was
    uploaded (the release API's `digest`). A file without one is downloaded and hashed here instead.
-3. Compares the manifest with the latest published one, the one the app reads now: every continent
-   the build did not cut must be in it as the latest manifest has it. A build carries what was
-   latest when it finished, so one published after another continent's build would hide that
-   continent. Run its `finish` job again then; --allow-dropped signs anyway (a build with carry
-   none that is meant to leave continents out).
+3. Checks the latest published manifest (the one the app reads now) and its Ed25519 signature
+   with `--public-key` (or the signing key's own public key), unless `--rehearsal`. Every carried
+   region must match that verified manifest, and every continent the build did not cut must be in
+   it as the latest manifest has it. A build carries what was latest when it finished, so one
+   published after another continent's build would hide that continent. Run its `finish` job again
+   then; `--allow-dropped` signs anyway when continents are left out, while still verifying any
+   carried regions against the signed latest manifest.
 4. Signs the manifest's exact bytes with the key (Ed25519) and writes the signed file:
 
        {"manifest": "<the manifest as a string>", "signature": "<base64>"}
@@ -70,16 +72,19 @@ def load_key(path: Path):
     return key
 
 
-def sign(document: str, key, expected_public: bytes | None) -> bytes:
-    """The signature over the document's UTF-8 bytes, checked with the key's own public key."""
+def public_bytes(key) -> bytes:
     from cryptography.hazmat.primitives import serialization
 
-    public = key.public_key()
-    raw = public.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+
+
+def sign(document: str, key, expected_public: bytes | None) -> bytes:
+    """The signature over the document's UTF-8 bytes, checked with the key's own public key."""
+    raw = public_bytes(key)
     if expected_public is not None and raw != expected_public:
         sys.exit("sign_manifest: the signing key does not match the public key the app checks with")
     signature = key.sign(document.encode("utf-8"))
-    public.verify(signature, document.encode("utf-8"))
+    key.public_key().verify(signature, document.encode("utf-8"))
     return signature
 
 
@@ -123,7 +128,19 @@ def main() -> None:
         if unknown:
             sys.exit("sign_manifest: nothing was signed: " + "; ".join(unknown))
         problems, notes = release.compare(parsed, assets, args.repo, tag, github.hash_url, release.published_assets(hub))
-        lost = carry.dropped(parsed, tag, carry.latest_manifest(hub, github.fetch))
+        latest_key = None if args.rehearsal else (expected if expected is not None else public_bytes(key))
+        try:
+            latest = carry.latest_manifest(hub, github.fetch, public_key=latest_key)
+        except carry.NoSignedManifestError as error:
+            if not (args.rehearsal or args.allow_dropped):
+                raise
+            if not args.rehearsal and carry.has_carried_regions(parsed, tag):
+                raise
+            print(f"sign_manifest: note: {error}")
+            latest = None
+        if not args.rehearsal:
+            problems.extend(carry.check_carried(parsed, tag, latest))
+        lost = carry.dropped(parsed, tag, latest)
     except (github.GitHubError, manifest.ManifestError, OSError, UnicodeDecodeError) as error:
         sys.exit(f"sign_manifest: {error}")
     for note in notes:

@@ -34,14 +34,9 @@ DEFAULT_REPO = "gillohner/pubky-maps-regions"
 def check_signature(document: str, signature: bytes, public_key: bytes) -> None:
     """Raises ManifestError unless the signature is the key's over the document's UTF-8 bytes."""
     try:
-        from cryptography.exceptions import InvalidSignature
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        manifest.verify_signature(document, signature, public_key)
     except ImportError:
         sys.exit("verify_manifest: the Python package 'cryptography' is needed (pip install cryptography)")
-    try:
-        Ed25519PublicKey.from_public_bytes(public_key).verify(signature, document.encode("utf-8"))
-    except InvalidSignature:
-        raise manifest.ManifestError("the signature is not valid for this manifest and this public key") from None
 
 
 def check_files(parsed: dict, folder: Path, need_all: bool) -> tuple[int, list[str], list[str]]:

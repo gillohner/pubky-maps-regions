@@ -53,6 +53,7 @@ class Hub:
 
     def __init__(self, repo, token=None, **_):
         assert repo == support.REPO, repo
+        self.repo = repo
 
     @classmethod
     def reset(cls):

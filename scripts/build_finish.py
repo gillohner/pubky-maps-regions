@@ -121,7 +121,7 @@ def main() -> None:
             else:
                 own = {facts["kind"]: facts["source"] for made in packs.values() for facts in made.values()}
                 carried = carry.select(latest[1], latest[0], plan["root"], set(plan["regions"]), own)
-                carried.features = carry.boundaries(latest[1], carried, github.fetch)
+                carried.features = carry.boundaries(latest[1], carried, hub.repo, github.fetch)
                 print(f"carry: release {latest[0]}: {len(carried.regions)} regions of "
                       f"{', '.join(carried.continents) or 'no other continent'}")
 

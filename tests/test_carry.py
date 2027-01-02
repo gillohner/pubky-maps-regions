@@ -93,38 +93,80 @@ class BoundariesTest(unittest.TestCase):
         return self.data
 
     def test_only_the_carried_regions_polygons_are_kept(self):
-        kept = carry.boundaries(self.latest, self.carried, self.fetch)
+        kept = carry.boundaries(self.latest, self.carried, support.REPO, self.fetch)
         self.assertEqual([feature["id"] for feature in kept], ["asia", "us/california"])
 
     def test_nothing_is_downloaded_when_nothing_is_carried(self):
-        self.assertEqual(carry.boundaries(self.latest, carry.Carried(), lambda url: self.fail(url)), [])
+        self.assertEqual(carry.boundaries(self.latest, carry.Carried(), support.REPO, lambda url: self.fail(url)), [])
 
     def test_a_file_that_is_not_the_one_the_manifest_names_is_refused(self):
         self.latest["boundaries"]["sha256"] = "0" * 64
         with self.assertRaises(manifest.ManifestError) as raised:
-            carry.boundaries(self.latest, self.carried, self.fetch)
+            carry.boundaries(self.latest, self.carried, support.REPO, self.fetch)
         self.assertIn("is not the file its manifest names", str(raised.exception))
 
     def test_a_missing_polygon_or_a_broken_file_is_refused(self):
         only = {"type": "FeatureCollection", "features": [geofabrik.Index(support.small_index()).get("asia").feature()]}
         self.set_file(gzip.compress(json.dumps(only).encode(), mtime=0))
         with self.assertRaises(manifest.ManifestError) as raised:
-            carry.boundaries(self.latest, self.carried, self.fetch)
+            carry.boundaries(self.latest, self.carried, support.REPO, self.fetch)
         self.assertIn("has no polygon of us/california", str(raised.exception))
         self.set_file(b"not gzip")
         with self.assertRaises(manifest.ManifestError) as raised:
-            carry.boundaries(self.latest, self.carried, self.fetch)
+            carry.boundaries(self.latest, self.carried, support.REPO, self.fetch)
         self.assertIn("cannot be read", str(raised.exception))
+
+    def test_boundaries_from_another_host_repo_or_release_are_refused_before_fetch(self):
+        for bad_url in (
+            "https://evil.example/boundaries-asia.geojson.gz",
+            manifest.release_url("other/repo", ASIA_TAG, "boundaries-asia.geojson.gz"),
+            manifest.release_url(support.REPO, "2026-11-01-asia", "boundaries-asia.geojson.gz"),
+        ):
+            self.latest["boundaries"]["url"] = bad_url
+            with self.assertRaises(manifest.ManifestError, msg=bad_url):
+                carry.boundaries(self.latest, self.carried, support.REPO, lambda url: self.fail(f"fetched {url}"))
+
+    def test_non_list_features_duplicate_ids_and_invalid_geometry_are_refused(self):
+        self.set_file(gzip.compress(json.dumps({"type": "FeatureCollection", "features": "not-a-list"}).encode(), mtime=0))
+        with self.assertRaises(manifest.ManifestError) as raised:
+            carry.boundaries(self.latest, self.carried, support.REPO, self.fetch)
+        self.assertIn("cannot be read", str(raised.exception))
+
+        index = geofabrik.Index(support.small_index())
+        dup = [index.get("asia").feature(), index.get("asia").feature(), index.get("us/california").feature()]
+        self.set_file(gzip.compress(json.dumps({"type": "FeatureCollection", "features": dup}).encode(), mtime=0))
+        with self.assertRaises(manifest.ManifestError) as raised:
+            carry.boundaries(self.latest, self.carried, support.REPO, self.fetch)
+        self.assertIn("asia", str(raised.exception))
+
+        bad_geom = [
+            {"type": "Feature", "id": ["not-hashable"], "properties": {}, "geometry": index.get("asia").feature()["geometry"]},
+            {"type": "Feature", "id": "asia", "properties": {}, "geometry": {"type": "Point", "coordinates": [0, 0]}},
+            index.get("us/california").feature(),
+        ]
+        self.set_file(gzip.compress(json.dumps({"type": "FeatureCollection", "features": bad_geom}).encode(), mtime=0))
+        with self.assertRaises(manifest.ManifestError):
+            carry.boundaries(self.latest, self.carried, support.REPO, self.fetch)
 
 
 class LatestManifestTest(unittest.TestCase):
     def test_the_signed_manifest_of_the_latest_release_is_read(self):
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        key = Ed25519PrivateKey.generate()
+        other_key = Ed25519PrivateKey.generate()
+        pub = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        other_pub = other_key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
         document = manifest.serialize(asia_manifest())
+        payload = manifest.envelope(document, key.sign(document.encode("utf-8"))).encode("utf-8")
         url = manifest.release_url(support.REPO, ASIA_TAG, manifest.SIGNED_NAME)
 
         class Hub:
+            repo = support.REPO
             latest = {"id": 7, "tag_name": ASIA_TAG}
-            files = [{"name": manifest.SIGNED_NAME, "state": "uploaded", "browser_download_url": url}]
+            files = [{"name": manifest.SIGNED_NAME, "state": "uploaded", "size": len(payload),
+                      "digest": "sha256:" + hashlib.sha256(payload).hexdigest(), "browser_download_url": url}]
 
             def latest_release(self):
                 return self.latest
@@ -132,8 +174,20 @@ class LatestManifestTest(unittest.TestCase):
             def assets(self, release_id):
                 return self.files if release_id == 7 else []
 
-        fetched = carry.latest_manifest(Hub(), lambda asked: manifest.envelope(document, bytes(64)).encode())
+        fetched = carry.latest_manifest(Hub(), lambda asked: payload, public_key=pub)
         self.assertEqual(fetched, (ASIA_TAG, json.loads(document)))
+        with self.assertRaises(manifest.ManifestError):
+            carry.latest_manifest(Hub(), lambda asked: payload, public_key=other_pub)
+        with self.assertRaises(manifest.ManifestError):
+            carry.latest_manifest(Hub(), lambda asked: payload[:len(payload) - 1] + b" ", public_key=pub)
+        Hub.files[0]["size"] += 1
+        with self.assertRaises(manifest.ManifestError):
+            carry.latest_manifest(Hub(), lambda asked: payload, public_key=pub)
+        Hub.files[0]["size"] -= 1
+        Hub.files[0]["browser_download_url"] = manifest.release_url("other/repo", ASIA_TAG, manifest.SIGNED_NAME)
+        with self.assertRaises(manifest.ManifestError):
+            carry.latest_manifest(Hub(), lambda asked: self.fail(asked), public_key=pub)
+
         Hub.files = [{"name": manifest.UNSIGNED_NAME, "state": "uploaded", "browser_download_url": url}]
         with self.assertRaises(manifest.ManifestError) as raised:  # carrying nothing would drop Asia for good
             carry.latest_manifest(Hub(), lambda asked: self.fail(asked))
@@ -219,6 +273,41 @@ class CompareCarriedTest(unittest.TestCase):
         problems, _ = self.compare()
         self.assertIn(f"is not a file of release {support.TAG} of {support.REPO}", problems[0])
 
+    def test_boundaries_and_world_must_come_from_the_release_itself(self):
+        asia = asia_manifest()
+        self.published[ASIA_TAG] += [a for a in support.assets_of(asia)
+                                     if a["name"] in ("boundaries-asia.geojson.gz", "world.osm-vector.pmtiles")]
+        for key, entry in (("boundaries", asia["boundaries"]), ("world", asia["world"]["files"]["tiles"])):
+            doc_before = json.loads(json.dumps(self.document))
+            if key == "boundaries":
+                self.document["boundaries"] = dict(entry)
+            else:
+                self.document["world"]["files"]["tiles"] = dict(entry)
+            problems, _ = self.compare()
+            self.assertEqual(len(problems), 1, (key, problems))
+            self.assertIn(f"is not a file of release {support.TAG} of {support.REPO}", problems[0])
+            self.document = doc_before
+
+    def test_a_region_cannot_mix_files_from_different_releases(self):
+        search_entry = {
+            "url": manifest.release_url(support.REPO, support.TAG, "us-california.search.db"),
+            "size": 100,
+            "sha256": "ee" * 32,
+        }
+        self.assets.append({"id": 99, "name": "us-california.search.db", "size": 100, "state": "uploaded",
+                            "digest": "sha256:" + "ee" * 32, "browser_download_url": search_entry["url"]})
+        self.document["sources"]["search"] = dict(support.SOURCES["search"][1])
+        self.document["regions"][-1]["files"]["search"] = search_entry
+        problems, _ = self.compare()
+        self.assertTrue(any("us/california" in p and "different releases" in p for p in problems), problems)
+
+    def test_odd_tag_in_a_carried_url_is_a_listed_problem(self):
+        entry = self.document["regions"][-1]["files"]["tiles"]
+        entry["url"] = f"https://github.com/{support.REPO}/releases/download/../us-california.openmaptiles.pmtiles"
+        problems, _ = self.compare()
+        self.assertEqual(len(problems), 1)
+        self.assertIn(f"is not a file of release {support.TAG} of {support.REPO}", problems[0])
+
 
 class PublishedAssetsTest(unittest.TestCase):
     def test_only_published_releases_answer_and_each_is_asked_once(self):
@@ -226,10 +315,12 @@ class PublishedAssetsTest(unittest.TestCase):
 
         class Hub:
             releases = {
-                "published": {"id": 1, "prerelease": False, "draft": False, "name": "Region packs published"},
-                "pre": {"id": 2, "prerelease": True, "draft": False, "name": "Region packs pre"},
-                "draft": {"id": 3, "prerelease": False, "draft": True, "name": "Region packs draft"},
-                "test": {"id": 4, "prerelease": False, "draft": False, "name": "Test build test"},
+                "published": {"id": 1, "tag_name": "published", "prerelease": False, "draft": False, "name": "Region packs published"},
+                "pre": {"id": 2, "tag_name": "pre", "prerelease": True, "draft": False, "name": "Region packs pre"},
+                "draft": {"id": 3, "tag_name": "draft", "prerelease": False, "draft": True, "name": "Region packs draft"},
+                "test": {"id": 4, "tag_name": "test", "prerelease": False, "draft": False, "name": "Test build test"},
+                "wrong-tag": {"id": 5, "tag_name": "other", "prerelease": False, "draft": False, "name": "Region packs other"},
+                "..": [{"id": 6}],
             }
 
             def release_by_tag(self, tag):
@@ -242,9 +333,9 @@ class PublishedAssetsTest(unittest.TestCase):
         assets_of = release.published_assets(Hub())
         self.assertEqual(assets_of("published"), [{"name": "file-1"}])
         self.assertEqual(assets_of("published"), [{"name": "file-1"}])
-        for tag in ("pre", "draft", "test", "gone"):
+        for tag in ("pre", "draft", "test", "wrong-tag", "gone", ".."):
             self.assertIsNone(assets_of(tag), tag)
-        self.assertEqual(asked, ["published", "pre", "draft", "test", "gone"])
+        self.assertEqual(asked, ["published", "pre", "draft", "test", "wrong-tag", "gone"])
 
 
 class ReleaseOfTest(unittest.TestCase):
@@ -254,7 +345,13 @@ class ReleaseOfTest(unittest.TestCase):
         self.assertEqual(manifest.release_tag(url), "2026-12-27-europe")
         for other in ("https://evil.example/a/b/releases/download/t/x", "http://github.com/a/b/releases/download/t/x",
                       "https://github.com/a/b/releases/download/t/x?y=1", "https://github.com/a/b/releases/t/x",
-                      "https://github.com/a/b/releases/download/t/sub/x"):
+                      "https://github.com/a/b/releases/download/t/sub/x",
+                      "https://github.com/a/b/releases/download/../x",
+                      "https://github.com/a/b/releases/download/./x",
+                      "https://github.com/a/b/releases/download/%2e%2e/x",
+                      "https://github.com/a/b/releases/download/latest/x",
+                      "https://github.com/a/b/releases/download/a%2Fb/x",
+                      "https://github.com/a/b/releases/download/-bad/x"):
             self.assertIsNone(manifest.release_of(other), other)
 
 

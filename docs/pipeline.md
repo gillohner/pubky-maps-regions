@@ -205,7 +205,10 @@ other continents of the latest published manifest into its own:
 - A test build and a build with `carry` `none` list only their own regions. `carry` `none` drops
   every other continent from the app once the build is published.
 - A latest release without a signed `regions.json` fails a full build: carrying nothing would drop
-  every other continent from this manifest and each later one.
+  every other continent from this manifest and each later one. `build_finish.py` has no signing key
+  and no `cryptography` package, so it checks the latest `regions.json`'s address, size and SHA-256
+  against the release API without verifying its Ed25519 signature; `sign_manifest.py` verifies the
+  signature before signing.
 - A region Geofabrik moves into the continent being built from another one is listed twice and
   refused. Build the other continent again first (it then leaves the region out), or use `carry`
   `none` and build the other continents again afterwards.
@@ -238,11 +241,15 @@ Do this on the machine that holds the app's update-feed key. You need `python3` 
 
    The command downloads `regions.unsigned.json` from the release and compares every file it names
    with the release: the file must be part of this release, at this release's address, with the
-   manifest's size and SHA-256; a carried continent's file must be so part of the published release
-   its address names. Then it compares the manifest with the latest published one: every continent
-   the build did not cut must be in it as the latest manifest has it, or publishing it would hide
-   that continent (a build carries what was latest when its `finish` ran: run that job again;
-   `--allow-dropped` signs anyway, for a build that is meant to leave continents out). Then it signs
+   manifest's size and SHA-256 (`boundaries` and `world` only in this release, each region's files
+   from one release); a carried continent's file must be so part of the published release
+   its address names. Then, unless `--rehearsal`, it verifies the latest published manifest's
+   Ed25519 signature with `--public-key` (or the signing key's own public key), requires every
+   carried region to match that verified manifest, and checks that every continent the build did
+   not cut is in it as the latest manifest has it, or publishing it would hide that continent (a
+   build carries what was latest when its `finish` ran: run that job again; `--allow-dropped` signs
+   anyway, for a build that is meant to leave continents out, while still refusing unverified carried
+   regions). Then it signs
    and writes `regions.json` into the current folder. When anything differs, it signs nothing and
    says what differs. It also signs nothing when the manifest has a top-level name a build does not
    write, or when the release is a test build.

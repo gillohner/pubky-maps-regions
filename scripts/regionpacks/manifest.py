@@ -33,10 +33,15 @@ _TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z")
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+RELEASE_TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 
 
 class ManifestError(ValueError):
     """A manifest cannot be written from what the build made, or a file is not a signed manifest."""
+
+
+def is_usable_tag(tag: str) -> bool:
+    return bool(RELEASE_TAG.fullmatch(tag)) and tag != "latest"
 
 
 def release_url(repo: str, tag: str, name: str) -> str:
@@ -50,7 +55,10 @@ def release_of(url: str) -> tuple[str, str] | None:
     if (parts.scheme != "https" or parts.netloc != "github.com" or parts.query or parts.fragment or len(path) != 7
             or path[0] != "" or path[3:5] != ["releases", "download"] or not all(path[1:])):
         return None
-    return f"{path[1]}/{path[2]}", urllib.parse.unquote(path[5])
+    tag = urllib.parse.unquote(path[5])
+    if not is_usable_tag(tag):
+        return None
+    return f"{path[1]}/{path[2]}", tag
 
 
 def release_tag(url: str) -> str | None:
@@ -369,3 +377,14 @@ def public_key_bytes(text: str) -> bytes:
     if len(key) != 32:
         raise ManifestError("the public key is not 32 bytes")
     return key
+
+
+def verify_signature(document: str, signature: bytes, public_key: bytes) -> None:
+    """Raises ManifestError unless `signature` is `public_key`'s Ed25519 signature over `document`."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    try:
+        Ed25519PublicKey.from_public_bytes(public_key).verify(signature, document.encode("utf-8"))
+    except (InvalidSignature, ValueError):
+        raise ManifestError("the signature is not valid for this manifest and this public key") from None
