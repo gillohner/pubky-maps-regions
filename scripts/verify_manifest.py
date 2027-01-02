@@ -13,7 +13,8 @@ The manifest is a file or an https address.
 --unsigned    the file is the bare manifest, as a build writes it; only the format is checked.
 --files       a folder of downloaded files (a mirror): each file found there by its name must have
               the manifest's size and SHA-256. With --all-files, every file must be there.
---release     compare the manifest with the files of this GitHub release, as sign_manifest.py does.
+--release     compare the manifest with the files of this GitHub release, as sign_manifest.py does
+              (a carried continent's files with those of their own published release).
 
 Ends with an error when a check fails.
 """
@@ -33,14 +34,9 @@ DEFAULT_REPO = "gillohner/pubky-maps-regions"
 def check_signature(document: str, signature: bytes, public_key: bytes) -> None:
     """Raises ManifestError unless the signature is the key's over the document's UTF-8 bytes."""
     try:
-        from cryptography.exceptions import InvalidSignature
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        manifest.verify_signature(document, signature, public_key)
     except ImportError:
         sys.exit("verify_manifest: the Python package 'cryptography' is needed (pip install cryptography)")
-    try:
-        Ed25519PublicKey.from_public_bytes(public_key).verify(signature, document.encode("utf-8"))
-    except InvalidSignature:
-        raise manifest.ManifestError("the signature is not valid for this manifest and this public key") from None
 
 
 def check_files(parsed: dict, folder: Path, need_all: bool) -> tuple[int, list[str], list[str]]:
@@ -103,7 +99,8 @@ def main() -> None:
             target = hub.release_by_tag(tag)
             if target is None:
                 sys.exit(f"verify_manifest: {args.repo} has no release {tag}")
-            found, notes = release.compare(parsed, hub.assets(target["id"]), args.repo, tag, github.hash_url)
+            found, notes = release.compare(parsed, hub.assets(target["id"]), args.repo, tag, github.hash_url,
+                                           release.published_assets(hub))
             problems += found
             for note in notes:
                 print(f"verify_manifest: note: {note}")

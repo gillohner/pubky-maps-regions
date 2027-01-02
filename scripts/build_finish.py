@@ -4,18 +4,24 @@
 1. Cuts the whole world at zoom 0 to 6 from VersaTiles' two planet files: the map around the
    regions. This is so with either builder: a planet-wide Planetiler build does not fit a runner.
 2. Writes boundaries-<root>.geojson.gz: the polygon of every region of the build, from the
-   plan's copy of Geofabrik's index.
-3. Writes regions.unsigned.json from the facts files build_packs.py wrote, and checks it.
+   plan's copy of Geofabrik's index, and of every carried region (3).
+3. A full build carries the other continents of the latest published manifest, the one the app
+   reads: their regions, each file at its address in the release that holds it, and their
+   polygons. So the new manifest lists every continent built so far.
+4. Writes regions.unsigned.json from the facts files build_packs.py wrote, and checks it.
 
 Usage: build_finish.py --plan <dir> --facts <dir or file>... --out <dir>
-                       [--repo owner/name] [--work <dir>] [--upload]
+                       [--repo owner/name] [--work <dir>] [--upload] [--carry latest|none]
 
 --plan    the folder plan_build.py wrote (plan.json, index-v1.json; with the planetiler builder
           also inputs.json, which the manifest names)
 --facts   packs.json files of build_packs.py, or folders that hold them
 --upload  upload the three kinds of file to the plan's release, compare the manifest with the
-          release's files, and write the release's text. A release the build may not write into
-          (published, signed, another kind or builder) is refused before anything is cut.
+          release's files (a carried file with the one of its own published release), and write
+          the release's text. A release the build may not write into (published, signed, another
+          kind or builder) is refused before anything is cut.
+--carry   latest (the default): a full build lists the other continents of the latest published
+          manifest; none: only the build's own. A test build carries nothing.
 
 The manifest's addresses are those of the plan's release in --repo, also without --upload.
 """
@@ -31,12 +37,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from regionpacks import builders, cut, geofabrik, github, manifest, planetiler, release, tools  # noqa: E402
+from regionpacks import builders, carry, cut, geofabrik, github, manifest, planetiler, release, tools  # noqa: E402
 
 
-def boundaries(listed: list, root: str, out: Path) -> dict:
-    """Writes the regions' polygons as gzipped GeoJSON and returns the file's facts."""
-    collection = {"type": "FeatureCollection", "features": [region.feature() for region in listed]}
+def boundaries(listed: list, root: str, out: Path, carried: list[dict] | None = None) -> dict:
+    """Writes the regions' polygons as gzipped GeoJSON and returns the file's facts.
+
+    carried: the polygons of the carried continents' regions, as the latest boundaries file has them.
+    """
+    collection = {"type": "FeatureCollection", "features": [region.feature() for region in listed] + (carried or [])}
     data = json.dumps(collection, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     path = out / f"boundaries-{cut.file_stem(root)}.geojson.gz"
     path.write_bytes(gzip.compress(data, compresslevel=9, mtime=0))
@@ -82,6 +91,8 @@ def main() -> None:
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--work", default="work")
     parser.add_argument("--upload", action="store_true")
+    parser.add_argument("--carry", choices=("latest", "none"), default="latest",
+                        help="list the other continents of the latest published manifest (full builds only)")
     parser.add_argument("--planet", default=cut.PLANET_BASE, help="where the planet files are")
     args = parser.parse_args()
 
@@ -102,20 +113,33 @@ def main() -> None:
                 sys.exit(f"build_finish: there is no release {tag}")
             release.check_writable(hub, target, plan["test"], builder)
 
+        carried = carry.Carried()
+        if args.carry == "latest" and not plan["test"]:
+            latest = carry.latest_manifest(hub, github.fetch)
+            if latest is None:
+                print("carry: there is no published manifest yet; the manifest lists only this build")
+            else:
+                own = {facts["kind"]: facts["source"] for made in packs.values() for facts in made.values()}
+                carried = carry.select(latest[1], latest[0], plan["root"], set(plan["regions"]), own)
+                carried.features = carry.boundaries(latest[1], carried, hub.repo, github.fetch)
+                print(f"carry: release {latest[0]}: {len(carried.regions)} regions of "
+                      f"{', '.join(carried.continents) or 'no other continent'}")
+
         versatiles = tools.tool("versatiles", work / "tools")
         pmtiles_tool = tools.tool("pmtiles", work / "tools")
         world = {tile_set.name: cut.cut_world(versatiles, pmtiles_tool, tile_set, out, args.planet)
                  for tile_set in builders.WORLD}
         for name, facts in world.items():
             print(f"world {name}: {facts['size'] / 1e6:.1f} MB, {facts['tiles']} tiles, {facts['seconds']:.0f} s")
-        edges = boundaries(listed, plan["root"], out)
-        print(f"{edges['name']}: {edges['size'] / 1e6:.2f} MB, {len(listed)} regions")
+        edges = boundaries(listed, plan["root"], out, carried.features)
+        print(f"{edges['name']}: {edges['size'] / 1e6:.2f} MB, {len(listed) + len(carried.features)} regions")
 
         built = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         document = manifest.build(listed, packs, world, cut.WORLD_MAX_ZOOM, edges, plan["index_date"], built,
                                   lambda name: manifest.release_url(args.repo, tag, name),
                                   extracts=extracts if builder == "planetiler" else None,
-                                  inputs=inputs_of(Path(args.plan)) if builder == "planetiler" else None)
+                                  inputs=inputs_of(Path(args.plan)) if builder == "planetiler" else None,
+                                  carried=carried)
         unsigned = out / manifest.UNSIGNED_NAME
         unsigned.write_text(manifest.serialize(document), encoding="utf-8")
         numbers = release.totals(document)
@@ -126,7 +150,8 @@ def main() -> None:
             release.check_writable(hub, target, plan["test"], builder)  # again: the world took minutes
             for facts in [*world.values(), edges]:
                 release.upload(hub, target, out / facts["name"], facts["sha256"])
-            problems, notes = release.compare(document, hub.assets(target["id"]), args.repo, tag, github.hash_url)
+            problems, notes = release.compare(document, hub.assets(target["id"]), args.repo, tag, github.hash_url,
+                                              release.published_assets(hub))
             for note in notes:
                 print(f"note: {note}")
             if problems:
@@ -135,7 +160,7 @@ def main() -> None:
                 sys.exit(f"build_finish: the manifest does not match release {tag} in {len(problems)} points; "
                          f"{manifest.UNSIGNED_NAME} was not uploaded")
             release.upload(hub, target, unsigned)
-            hub.update_release(target["id"], body=release.describe(document, builder))
+            hub.update_release(target["id"], body=release.describe(document, builder, carried))
             print(f"build_finish: release {tag} matches its manifest and is ready to be signed")
     except (geofabrik.GeofabrikError, tools.ToolError, cut.PackError, github.GitHubError, manifest.ManifestError,
             OSError, KeyError, ValueError) as error:
@@ -144,7 +169,7 @@ def main() -> None:
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as file:
-            file.write(f"### Release `{tag}`\n\n{release.describe(document, builder)}\n")
+            file.write(f"### Release `{tag}`\n\n{release.describe(document, builder, carried)}\n")
 
 
 if __name__ == "__main__":

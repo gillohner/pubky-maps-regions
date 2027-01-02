@@ -6,6 +6,7 @@ import importlib
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -47,16 +48,23 @@ class Hub:
     uploads: list = []
     deleted: list = []
     fail_uploads_of: set = set()
+    latest: str | None = None  # the tag of the release GitHub calls latest
+    served: dict = {}  # address -> bytes, for github.fetch
 
     def __init__(self, repo, token=None, **_):
         assert repo == support.REPO, repo
+        self.repo = repo
 
     @classmethod
     def reset(cls):
         cls.releases, cls.uploads, cls.deleted, cls.fail_uploads_of = {}, [], [], set()
+        cls.latest, cls.served = None, {}
 
     def release_by_tag(self, tag):
         return self.releases.get(tag)
+
+    def latest_release(self):
+        return self.releases.get(self.latest) if self.latest else None
 
     def recent_releases(self):
         return list(self.releases.values())
@@ -81,6 +89,7 @@ class Hub:
         asset = {"id": len(self.uploads) + 1, "name": path.name, "size": path.stat().st_size, "state": "uploaded",
                  "digest": f"sha256:{sha256}", "browser_download_url": manifest.release_url(support.REPO, tag, path.name)}
         self._by_id(release_id)["assets"][path.name] = asset
+        self.served[asset["browser_download_url"]] = path.read_bytes()
         self.uploads.append(path.name)
         return asset
 
@@ -167,6 +176,7 @@ class ScriptsTest(unittest.TestCase):
             mock.patch.object(geofabrik, "SNAPSHOT", self.index_file),
             mock.patch.object(geofabrik, "SNAPSHOT_INFO", self.info_file),
             mock.patch.object(github, "GitHub", Hub),
+            mock.patch.object(github, "fetch", lambda url, **_: Hub.served[url]),
             mock.patch.object(search, "build", self.search),
             mock.patch.object(transit, "build", self.transit),
             mock.patch.object(overture, "build", self.overture),
@@ -558,6 +568,78 @@ class ScriptsTest(unittest.TestCase):
         self.assertEqual(sorted(now), sorted(first))
         self.assertNotEqual(now["berlin.openmaptiles.pmtiles"], first["berlin.openmaptiles.pmtiles"])
         self.assertEqual(now["switzerland.openmaptiles.pmtiles"], first["switzerland.openmaptiles.pmtiles"])
+
+    def publish(self, tag):
+        """Does what the signer does with a finished build: regions.json beside it, published as latest."""
+        out = self.root / "out"
+        document = (out / manifest.UNSIGNED_NAME).read_text(encoding="utf-8")
+        signed = out / manifest.SIGNED_NAME
+        signed.write_text(manifest.envelope(document, bytes(64)), encoding="utf-8")
+        target = Hub.releases[tag]
+        Hub(support.REPO).upload_asset(target["id"], signed, tools.sha256_of(signed), "application/json")
+        target["prerelease"] = False
+        Hub.latest = tag
+        shutil.rmtree(self.root / "facts")  # the next build writes its own
+        return json.loads(document)
+
+    def test_a_continent_build_lists_the_continents_the_latest_manifest_has(self):
+        europe = self.build("--jobs", "2")["tag"]
+        self.assertEqual(self.finish("--upload")[0], 0)
+        first = self.publish(europe)
+
+        asia = self.build("--root", "asia", "--jobs", "1")["tag"]
+        code, printed = self.finish("--upload")
+        self.assertEqual(code, 0, printed)
+        self.assertIn(f"carry: release {europe}: 6 regions of Europe", printed)
+        self.assertIn("files are in earlier published releases (other continents) and were compared there", printed)
+        unsigned = self.root / "out" / manifest.UNSIGNED_NAME
+        document = json.loads(unsigned.read_text(encoding="utf-8"))
+        self.assertEqual([r["id"] for r in document["regions"]],
+                         ["asia", "us/california", "europe", "germany", "bayern", "berlin", "liechtenstein", "switzerland"])
+        self.assertEqual(document["regions"][2:], first["regions"], "carried as the latest manifest has them")
+        own = next(r for r in document["regions"] if r["id"] == "us/california")
+        self.assertTrue(own["files"]["tiles"]["url"].endswith(f"/{asia}/us-california.openmaptiles.pmtiles"))
+        edges = self.root / "out" / "boundaries-asia.geojson.gz"
+        polygons = json.loads(gzip.decompress(edges.read_bytes()))["features"]
+        self.assertEqual(sorted(f["id"] for f in polygons), sorted(r["id"] for r in document["regions"]))
+        self.assertIn(f"- Also lists Europe as release {europe}'s manifest does (4 regions), each file in the "
+                      f"release that holds it ({europe}).\n", Hub.releases[asia]["body"])
+        code, printed = run(verify_manifest, unsigned, "--unsigned", "--release", asia, "--repo", support.REPO)
+        self.assertEqual(code, 0, printed)
+
+        # Europe built again: it replaces the Europe of the latest manifest and carries Asia.
+        self.publish(asia)
+        again = self.build("--tag", "2027-02-03-europe", "--jobs", "1")["tag"]
+        code, printed = self.finish("--upload")
+        self.assertEqual(code, 0, printed)
+        document = json.loads(unsigned.read_text(encoding="utf-8"))
+        self.assertEqual([r["id"] for r in document["regions"]],
+                         ["europe", "germany", "bayern", "berlin", "liechtenstein", "switzerland", "asia", "us/california"])
+        tags = {manifest.release_tag(entry["url"]) for _, entry in manifest.files_of(document)}
+        self.assertEqual(tags, {again, asia}, "nothing is left of the first Europe build")
+
+    def test_a_carried_file_must_be_in_a_published_release(self):
+        europe = self.build("--jobs", "1")["tag"]
+        self.assertEqual(self.finish("--upload")[0], 0)
+        self.publish(europe)
+        Hub.releases[europe]["prerelease"] = True  # taken back after the Asia build read its manifest
+        self.build("--root", "asia", "--jobs", "1")
+        code, printed = self.finish("--upload")
+        self.assertIn(f"which is not a published release of the region packs", printed)
+        self.assertIn("regions.unsigned.json was not uploaded", str(code))
+
+    def test_test_builds_and_carry_none_list_only_their_own_regions(self):
+        europe = self.build("--jobs", "1")["tag"]
+        self.assertEqual(self.finish("--upload")[0], 0)
+        self.publish(europe)
+        for plan_args, finish_args in ((["--jobs", "1"], ["--carry", "none"]), (["--regions", "us/california"], [])):
+            shutil.rmtree(self.root / "facts", ignore_errors=True)
+            self.build("--root", "asia", *plan_args)
+            code, printed = self.finish("--upload", *finish_args)
+            self.assertEqual(code, 0, printed)
+            self.assertNotIn("carry: release", printed)
+            document = json.loads((self.root / "out" / manifest.UNSIGNED_NAME).read_text(encoding="utf-8"))
+            self.assertEqual([r["id"] for r in document["regions"]], ["asia", "us/california"])
 
     def test_a_job_run_again_builds_only_what_it_did_not_finish(self):
         self.plan("--jobs", "1")

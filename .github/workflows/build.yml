@@ -13,7 +13,8 @@ name: build
 #           planet files, and no search or Overture file. Each file is checked, uploaded and deleted
 #           before the next region.
 #   finish  the world pack (VersaTiles, zoom 0 to 6), the boundaries file and regions.unsigned.json,
-#           compared with the release's files before it is uploaded (scripts/build_finish.py);
+#           which also lists the other continents of the latest published manifest, compared with
+#           the releases' files before it is uploaded (scripts/build_finish.py);
 #           then a signing rehearsal with a key made for this run only
 #
 # The build holds no signing key. The app uses a release once regions.json, the signed manifest, is
@@ -55,6 +56,12 @@ on:
         type: choice
         options: [planetiler, versatiles]
         default: planetiler
+        required: true
+      carry:
+        description: "latest: also list the other continents of the latest published manifest; none: only this build's"
+        type: choice
+        options: [latest, none]
+        default: latest
         required: true
 concurrency:
   # One build per continent at a time, whatever its tag: two could write into the same release.
@@ -310,11 +317,14 @@ jobs:
           path: facts
           merge-multiple: true
       - name: world pack, boundaries and the unsigned manifest
+        # A full build also lists the other continents of the latest published manifest, the one the
+        # app reads (docs/pipeline.md#several-continents).
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          CARRY: ${{ inputs.carry || 'latest' }}
         run: |
           python3 -I scripts/build_finish.py --plan plan --facts facts --out "$RUNNER_TEMP/out" \
-            --work "$RUNNER_TEMP/work" --upload
+            --work "$RUNNER_TEMP/work" --upload --carry "$CARRY"
       - name: check the published manifest
         # Reads regions.unsigned.json back from the release, as the signing machine and a mirror do.
         env:

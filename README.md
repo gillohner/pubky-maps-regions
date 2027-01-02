@@ -4,8 +4,9 @@ Offline region packs for [Pubky Maps](https://github.com/gillohner/pubky-maps), 
 that builds them. A pack is the map of one region (a country, or a part of a large one) as files the
 app downloads once and then reads without a connection.
 
-Status: the pipeline builds Europe: 218 regions, 27.9 GB in all, half of them under 67 MB, the
-largest (Sweden) 1.7 GB. The packs are the files of this repository's
+Status: the pipeline builds one continent per run, and each manifest lists every continent built
+so far ([Several continents](docs/pipeline.md#several-continents)). Published today: Europe, 218
+regions, 27.9 GB in all, half of them under 67 MB, the largest (Sweden) 1.7 GB. The packs are the files of this repository's
 [releases](https://github.com/gillohner/pubky-maps-regions/releases).
 
 ## What a release holds
@@ -132,10 +133,13 @@ A mirror is a folder on a web server that holds `regions.json` and the release's
 under their own names. The app asks a mirror for a file by its name, and checks every file against
 the signed manifest, so a mirror cannot change a pack.
 
-1. Download a published release into a folder:
+1. Download the published release into a folder. When `regions.json` carries other continents, their
+   packs live in the earlier releases that `regions.json` names, so download those releases' files
+   into the same folder too (keeping `<tag>`'s `regions.json` last so it stays in place):
 
    ```sh
-   gh release download <tag> -R gillohner/pubky-maps-regions -D mirror
+   gh release download <earlier-tag> -R gillohner/pubky-maps-regions -D mirror --clobber
+   gh release download <tag> -R gillohner/pubky-maps-regions -D mirror --clobber
    ```
 
 2. Check the folder against the signed manifest. `update-feed-key.pub` is the public key in the

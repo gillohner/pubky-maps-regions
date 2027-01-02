@@ -8,10 +8,18 @@ Usage: sign_manifest.py --key <Ed25519 private key, PEM> --release <tag>
    only the names a build writes at its top level: the key also signs the app's update feed, and a
    document with other names is not signed.
 2. Compares every file the manifest names with the release: it must be a file of this release, at
-   this release's address, with the manifest's size and SHA-256. The SHA-256 is the one GitHub
-   computed when the file was uploaded (the release API's `digest`). A file without one is
-   downloaded and hashed here instead.
-3. Signs the manifest's exact bytes with the key (Ed25519) and writes the signed file:
+   this release's address, with the manifest's size and SHA-256. A file of a continent the build
+   carried from the latest published manifest must be so a file of the published release it names
+   (never a pre-release or a test build). The SHA-256 is the one GitHub computed when the file was
+   uploaded (the release API's `digest`). A file without one is downloaded and hashed here instead.
+3. Checks the latest published manifest (the one the app reads now) and its Ed25519 signature
+   with `--public-key` (or the signing key's own public key), unless `--rehearsal`. Every carried
+   region must match that verified manifest, and every continent the build did not cut must be in
+   it as the latest manifest has it. A build carries what was latest when it finished, so one
+   published after another continent's build would hide that continent. Run its `finish` job again
+   then; `--allow-dropped` signs anyway when continents are left out, while still verifying any
+   carried regions against the signed latest manifest.
+4. Signs the manifest's exact bytes with the key (Ed25519) and writes the signed file:
 
        {"manifest": "<the manifest as a string>", "signature": "<base64>"}
 
@@ -39,7 +47,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from regionpacks import github, manifest, release  # noqa: E402
+from regionpacks import carry, github, manifest, release  # noqa: E402
 
 DEFAULT_REPO = "gillohner/pubky-maps-regions"
 
@@ -64,16 +72,19 @@ def load_key(path: Path):
     return key
 
 
-def sign(document: str, key, expected_public: bytes | None) -> bytes:
-    """The signature over the document's UTF-8 bytes, checked with the key's own public key."""
+def public_bytes(key) -> bytes:
     from cryptography.hazmat.primitives import serialization
 
-    public = key.public_key()
-    raw = public.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+
+
+def sign(document: str, key, expected_public: bytes | None) -> bytes:
+    """The signature over the document's UTF-8 bytes, checked with the key's own public key."""
+    raw = public_bytes(key)
     if expected_public is not None and raw != expected_public:
         sys.exit("sign_manifest: the signing key does not match the public key the app checks with")
     signature = key.sign(document.encode("utf-8"))
-    public.verify(signature, document.encode("utf-8"))
+    key.public_key().verify(signature, document.encode("utf-8"))
     return signature
 
 
@@ -85,6 +96,8 @@ def main() -> None:
     parser.add_argument("--repo", default=DEFAULT_REPO)
     parser.add_argument("--out", default=manifest.SIGNED_NAME)
     parser.add_argument("--rehearsal", action="store_true", help="try the signing with a throwaway key")
+    parser.add_argument("--allow-dropped", action="store_true",
+                        help="sign although the manifest leaves out continents the latest published manifest lists")
     args = parser.parse_args()
 
     key = load_key(Path(args.key))
@@ -114,7 +127,18 @@ def main() -> None:
         unknown = manifest.unsignable(parsed)
         if unknown:
             sys.exit("sign_manifest: nothing was signed: " + "; ".join(unknown))
-        problems, notes = release.compare(parsed, assets, args.repo, tag, github.hash_url)
+        problems, notes = release.compare(parsed, assets, args.repo, tag, github.hash_url, release.published_assets(hub))
+        latest_key = None if args.rehearsal else (expected if expected is not None else public_bytes(key))
+        try:
+            latest = carry.latest_manifest(hub, github.fetch, public_key=latest_key)
+        except manifest.ManifestError as error:
+            if not (args.rehearsal or (args.allow_dropped and not carry.has_carried_regions(parsed, tag))):
+                raise
+            print(f"sign_manifest: note: {error}")
+            latest = None
+        if not args.rehearsal:
+            problems.extend(carry.check_carried(parsed, tag, latest))
+        lost = carry.dropped(parsed, tag, latest)
     except (github.GitHubError, manifest.ManifestError, OSError, UnicodeDecodeError) as error:
         sys.exit(f"sign_manifest: {error}")
     for note in notes:
@@ -123,6 +147,13 @@ def main() -> None:
         for problem in problems[:50]:
             print(f"sign_manifest: {problem}", file=sys.stderr)
         sys.exit(f"sign_manifest: the manifest does not match release {tag} in {len(problems)} points; nothing was signed")
+    if lost and not (args.allow_dropped or args.rehearsal):
+        for problem in lost:
+            print(f"sign_manifest: {problem}", file=sys.stderr)
+        sys.exit("sign_manifest: publishing this manifest would hide continents the app lists now; nothing was signed. "
+                 "Run the build's finish job again, so that it carries them (or --allow-dropped)")
+    for problem in lost:
+        print(f"sign_manifest: note: {problem}")
 
     signature = sign(document, key, expected)
     out = Path(args.out)

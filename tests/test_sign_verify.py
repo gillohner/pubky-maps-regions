@@ -47,6 +47,9 @@ class Release:
         self.hashed = []
         self.sizes = {a["browser_download_url"]: (a["size"], a["digest"][7:] if a["digest"] else None) for a in self.assets}
         self.by_url = {}
+        self.others: dict[str, tuple[dict, list[dict]]] = {}  # other releases: tag -> (release, files)
+        self.latest: str | None = None  # the tag GitHub calls latest
+        self.served: dict[str, bytes] = {}  # other addresses github.fetch answers
 
     def patches(self):
         outer = self
@@ -54,16 +57,24 @@ class Release:
         class Hub:
             def __init__(self, repo, token=None, **_):
                 assert repo == support.REPO, repo
+                self.repo = repo
                 outer.tokens.append(token)
 
             def release_by_tag(self, tag):
                 found = {"id": 1, "tag_name": tag, "prerelease": True, "name": outer.name}
-                return found if tag == support.TAG else None
+                return found if tag == support.TAG else outer.others.get(tag, (None,))[0]
+
+            def latest_release(self):
+                return self.release_by_tag(outer.latest) if outer.latest else None
 
             def assets(self, release_id):
-                return outer.assets + [outer.unsigned]
+                if release_id == 1:
+                    return outer.assets + [outer.unsigned]
+                return next(files for found, files in outer.others.values() if found["id"] == release_id)
 
         def fetch(url, **_):
+            if url in outer.served:
+                return outer.served[url]
             assert url == outer.unsigned["browser_download_url"], url
             return outer.raw
 
@@ -118,6 +129,172 @@ class SignVerifyTest(unittest.TestCase):
         code, printed = run(verify_manifest, self.out, "--public-key", self.public_file)
         self.assertEqual(code, 0, printed)
         self.assertIn("the signature and the format are right", printed)
+
+    def asia(self, release, published=True, carried=True, signed_by=None, has_signed=True):
+        """Asia's release, published and the latest, with its signed manifest; with `carried`, the
+        manifest to sign lists Asia as that manifest does (a Europe build that carried it)."""
+        import hashlib
+        import test_carry
+
+        asia = test_carry.asia_manifest()
+        url = manifest.release_url(support.REPO, test_carry.ASIA_TAG, manifest.SIGNED_NAME)
+        serialized = manifest.serialize(asia)
+        sig_key = signed_by if signed_by is not None else self.key
+        sig = sig_key.sign(serialized.encode("utf-8")) if sig_key != "bad" else bytes(64)
+        payload = manifest.envelope(serialized, sig).encode("utf-8")
+        files = [a for a in support.assets_of(asia) if a["name"] == "us-california.openmaptiles.pmtiles"]
+        if has_signed:
+            release.served[url] = payload
+            files.append({"id": 77, "name": manifest.SIGNED_NAME, "state": "uploaded", "size": len(payload),
+                          "digest": "sha256:" + hashlib.sha256(payload).hexdigest(), "browser_download_url": url})
+        found = {"id": 2, "tag_name": test_carry.ASIA_TAG, "prerelease": not published, "draft": False,
+                 "name": f"Region packs {test_carry.ASIA_TAG}"}
+        release.others[test_carry.ASIA_TAG] = (found, files)
+        release.latest = test_carry.ASIA_TAG if published else None
+        if carried:
+            document = support.built_manifest()
+            document["regions"] += asia["regions"]
+            own = Release(document)
+            release.raw, release.unsigned = own.raw, own.unsigned
+        return release
+
+    def test_a_carried_continent_is_signed_only_from_a_published_release(self):
+        code, printed = self.sign("--public-key", self.public_file, release=self.asia(Release(self.document)))
+        self.assertEqual(code, 0, printed)
+        self.assertIn("1 files are in earlier published releases (other continents) and were compared there", printed)
+        self.out.unlink()
+        code, printed = self.sign("--public-key", self.public_file,
+                                  release=self.asia(Release(self.document), published=False))
+        self.assertIn("which is not a published release of the region packs", printed)
+        self.assertFalse(self.out.exists())
+
+    def test_latest_manifest_with_wrong_signature_or_tampered_carried_region_is_refused(self):
+        other = ed25519.Ed25519PrivateKey.generate()
+        for bad_sig in ("bad", other):
+            bad_latest = self.asia(Release(self.document), signed_by=bad_sig)
+            for flags in (["--public-key", self.public_file], [], ["--public-key", self.public_file, "--allow-dropped"]):
+                code, printed = self.sign(*flags, release=bad_latest)
+                self.assertNotEqual(code, 0, (bad_sig, flags, printed))
+                self.assertFalse(self.out.exists())
+            code, printed = self.sign("--rehearsal", release=bad_latest)
+            self.assertEqual(code, 0, printed)
+            self.out.unlink()
+
+        # Tampered carried region inside regions.unsigned.json is refused even with --allow-dropped.
+        tampered = self.asia(Release(self.document), carried=False)
+        import test_carry
+        mod_asia = test_carry.asia_manifest()
+        mod_asia["regions"][-1]["name"] = "Other California"
+        doc = support.built_manifest()
+        doc["regions"] += mod_asia["regions"]
+        own = Release(doc)
+        tampered.raw, tampered.unsigned = own.raw, own.unsigned
+        code, printed = self.sign("--public-key", self.public_file, "--allow-dropped", release=tampered)
+        self.assertNotEqual(code, 0, printed)
+        self.assertFalse(self.out.exists())
+
+        # Tampered carried-only source or a built-continent region pointing to another release is refused.
+        from regionpacks import carry
+        asia_tr = test_carry.asia_manifest(transit=True)
+        latest_tr = (test_carry.ASIA_TAG, asia_tr)
+        doc_tr = support.built_manifest()
+        doc_tr["regions"] += asia_tr["regions"]
+        doc_tr["sources"]["transit"] = dict(support.SOURCES["transit"][1], tool="other@1.0")
+        self.assertTrue(any("sources transit" in p for p in carry.check_carried(doc_tr, support.TAG, latest_tr)))
+
+        doc_mixed = support.built_manifest()
+        berlin = next(r for r in doc_mixed["regions"] if r["id"] == "berlin")
+        berlin["files"]["tiles"]["url"] = manifest.release_url(support.REPO, test_carry.ASIA_TAG, "berlin.openmaptiles.pmtiles")
+        self.assertTrue(any("berlin tiles" in p for p in carry.check_carried(doc_mixed, support.TAG, latest_tr)))
+
+    def test_rehearsal_and_allow_dropped_handle_latest_without_signed_manifest(self):
+        no_signed_carried = self.asia(Release(self.document), carried=True, has_signed=False)
+        code, printed = self.sign("--public-key", self.public_file, release=no_signed_carried)
+        self.assertIn("has no regions.json", printed)
+        self.assertFalse(self.out.exists())
+        # --allow-dropped must not skip checking carried regions against a verified latest manifest.
+        code, printed = self.sign("--public-key", self.public_file, "--allow-dropped", release=no_signed_carried)
+        self.assertNotEqual(code, 0, printed)
+        self.assertFalse(self.out.exists())
+        code, printed = self.sign("--rehearsal", release=no_signed_carried)
+        self.assertEqual(code, 0, printed)
+        self.assertIn("sign_manifest: note:", printed)
+        self.out.unlink()
+
+        # carry none (no carried regions) with --allow-dropped succeeds when latest has no regions.json.
+        no_signed_uncarried = self.asia(Release(self.document), carried=False, has_signed=False)
+        code, printed = self.sign("--public-key", self.public_file, "--allow-dropped", release=no_signed_uncarried)
+        self.assertEqual(code, 0, printed)
+        self.assertIn("sign_manifest: note:", printed)
+        self.out.unlink()
+
+        # Also when latest IS the release being rehearsed (published without regions.json).
+        self.release.latest = support.TAG
+        code, printed = self.sign("--rehearsal")
+        self.assertEqual(code, 0, printed)
+        self.assertIn("sign_manifest: note:", printed)
+
+    def test_broken_or_differently_signed_latest_manifest_recovery(self):
+        import hashlib
+        import test_carry
+
+        other = ed25519.Ed25519PrivateKey.generate()
+        url = manifest.release_url(support.REPO, test_carry.ASIA_TAG, manifest.SIGNED_NAME)
+
+        def make_case(kind: str, carried: bool) -> Release:
+            rel = self.asia(Release(self.document), carried=carried,
+                            signed_by=other if kind == "wrong_key" else self.key)
+            files = rel.others[test_carry.ASIA_TAG][1]
+            asset = next(item for item in files if item["name"] == manifest.SIGNED_NAME)
+            if kind in ("corrupt_json", "non_utf8"):
+                payload = b"{not json" if kind == "corrupt_json" else b"\xff\xfe"
+                rel.served[url] = payload
+                asset["size"] = len(payload)
+                asset["digest"] = "sha256:" + hashlib.sha256(payload).hexdigest()
+            elif kind == "wrong_digest":
+                asset["digest"] = "sha256:" + "0" * 64
+            return rel
+
+        for kind in ("wrong_key", "corrupt_json", "non_utf8", "wrong_digest"):
+            with self.subTest(kind=kind):
+                # Rehearsal passes even when latest is broken or differently signed.
+                code, printed = self.sign("--rehearsal", "--public-key", self.public_file,
+                                          release=make_case(kind, carried=True))
+                self.assertEqual(code, 0, printed)
+                self.out.unlink()
+
+                # carry: none (nothing carried) with --allow-dropped passes and notes the broken latest manifest.
+                code, printed = self.sign("--public-key", self.public_file, "--allow-dropped",
+                                          release=make_case(kind, carried=False))
+                self.assertEqual(code, 0, printed)
+                self.assertIn("sign_manifest: note:", printed)
+                self.out.unlink()
+
+                # --allow-dropped with a carried region still refuses.
+                code, printed = self.sign("--public-key", self.public_file, "--allow-dropped",
+                                          release=make_case(kind, carried=True))
+                self.assertNotEqual(code, 0, printed)
+                self.assertFalse(self.out.exists())
+
+                # Plain signing (without --allow-dropped or --rehearsal) refuses, whether carried or not.
+                for carried in (False, True):
+                    code, printed = self.sign("--public-key", self.public_file,
+                                              release=make_case(kind, carried=carried))
+                    self.assertNotEqual(code, 0, (kind, carried, printed))
+                    self.assertFalse(self.out.exists())
+
+    def test_a_manifest_that_would_hide_the_latest_continent_is_not_signed(self):
+        # Europe's build finished (carrying nothing) before Asia's release was published.
+        late = self.asia(Release(self.document), carried=False)
+        code, printed = self.sign("--public-key", self.public_file, release=late)
+        self.assertIn("Asia of release 2026-12-20-asia, the latest, is not in this manifest as it is there", printed)
+        self.assertIn("would hide continents the app lists now; nothing was signed", str(code))
+        self.assertFalse(self.out.exists())
+        code, printed = self.sign("--public-key", self.public_file, "--allow-dropped", release=late)
+        self.assertEqual(code, 0, printed)
+        code, printed = self.sign("--rehearsal", release=late)
+        self.assertEqual(code, 0, printed)
+        self.assertIn("sign_manifest: note: Asia of release 2026-12-20-asia", printed)
 
     def test_nothing_of_the_key_is_printed(self):
         _, printed = self.sign("--public-key", self.public_file)
@@ -354,6 +531,30 @@ class VerifyTest(unittest.TestCase):
             fake.assets.pop()
             code, printed = run(verify_manifest, self.unsigned, "--unsigned", "--release", support.TAG, "--repo", support.REPO)
             self.assertIn("1 checks failed", str(code))
+
+            import test_carry
+            mixed = support.built_manifest()
+            berlin = next(region for region in mixed["regions"] if region["id"] == "berlin")
+            other_url = manifest.release_url(support.REPO, test_carry.ASIA_TAG, "berlin.openmaptiles.pmtiles")
+            berlin["files"]["tiles"]["url"] = other_url
+            mixed_unsigned = self.root / "mixed.unsigned.json"
+            mixed_unsigned.write_text(manifest.serialize(mixed), encoding="utf-8")
+            fake_mixed = Release(support.built_manifest())
+            fake_mixed.others[test_carry.ASIA_TAG] = (
+                {"id": 2, "tag_name": test_carry.ASIA_TAG, "prerelease": False, "draft": False,
+                 "name": f"Region packs {test_carry.ASIA_TAG}"},
+                [{"id": 88, "name": "berlin.openmaptiles.pmtiles", "size": berlin["files"]["tiles"]["size"],
+                  "state": "uploaded", "digest": "sha256:" + berlin["files"]["tiles"]["sha256"],
+                  "browser_download_url": other_url}],
+            )
+            with contextlib.ExitStack() as mixed_stack:
+                for patch in fake_mixed.patches():
+                    mixed_stack.enter_context(patch)
+                code, printed = run(verify_manifest, mixed_unsigned, "--unsigned", "--release", support.TAG,
+                                    "--repo", support.REPO)
+            self.assertIn("1 checks failed", str(code))
+            self.assertIn("berlin:", printed)
+            self.assertIn(f"not {support.TAG}", printed)
 
 
 if __name__ == "__main__":

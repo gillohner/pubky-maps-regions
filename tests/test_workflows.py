@@ -64,13 +64,17 @@ class WorkflowRulesTest(unittest.TestCase):
                 if in_run:
                     self.assertNotIn("${{", line, f"{path.name}: {line.strip()}")
 
-    def test_the_build_runs_monthly_and_by_hand_with_its_four_inputs(self):
+    def test_the_build_runs_monthly_and_by_hand_with_its_five_inputs(self):
         build = BY_NAME["build"]
         self.assertRegex(build, r'cron: "\d+ \d+ \d+ \* \*"')
         inputs = re.findall(r"(?m)^      (\w+):\n        description:", build)
-        self.assertEqual(inputs, ["continent", "regions", "tag", "builder"])
+        self.assertEqual(inputs, ["continent", "regions", "tag", "builder", "carry"])
         self.assertIn("options: [planetiler, versatiles]\n        default: planetiler", build)
         self.assertIn("BUILDER: ${{ inputs.builder || 'planetiler' }}", build, "the monthly run has no inputs")
+        self.assertIn("options: [latest, none]\n        default: latest", build)
+        finish = build[build.index("\n  finish:"):]
+        self.assertIn("CARRY: ${{ inputs.carry || 'latest' }}", finish, "the monthly run carries the other continents")
+        self.assertIn('--upload --carry "$CARRY"', finish)
 
     def test_planetilers_inputs_are_downloaded_once_and_shared_through_the_runs_cache(self):
         build = BY_NAME["build"]

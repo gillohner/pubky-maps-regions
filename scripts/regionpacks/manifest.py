@@ -33,14 +33,38 @@ _TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z")
 _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+RELEASE_TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 
 
 class ManifestError(ValueError):
     """A manifest cannot be written from what the build made, or a file is not a signed manifest."""
 
 
+def is_usable_tag(tag: str) -> bool:
+    return bool(RELEASE_TAG.fullmatch(tag)) and tag != "latest"
+
+
 def release_url(repo: str, tag: str, name: str) -> str:
     return f"https://github.com/{repo}/releases/download/{urllib.parse.quote(tag, safe='')}/{name}"
+
+
+def release_of(url: str) -> tuple[str, str] | None:
+    """(owner/name, tag) of a GitHub release file's address; None for any other address."""
+    parts = urllib.parse.urlsplit(url)
+    path = parts.path.split("/")
+    if (parts.scheme != "https" or parts.netloc != "github.com" or parts.query or parts.fragment or len(path) != 7
+            or path[0] != "" or path[3:5] != ["releases", "download"] or not all(path[1:])):
+        return None
+    tag = urllib.parse.unquote(path[5])
+    if not is_usable_tag(tag):
+        return None
+    return f"{path[1]}/{path[2]}", tag
+
+
+def release_tag(url: str) -> str | None:
+    """The tag of the release a file's address is in; None when it is not a GitHub release file."""
+    found = release_of(url)
+    return found[1] if found else None
 
 
 def file_entry(facts: dict, url: str) -> dict:
@@ -60,7 +84,7 @@ def merged_source(kind: str, facts: list[dict], where: str) -> dict:
 
 def build(listed: list, packs: dict[str, dict[str, dict]], world: dict[str, dict], world_max_zoom: int,
           boundaries: dict, boundaries_date: str, built: str, url_of,
-          extracts: dict[str, dict] | None = None, inputs: dict | None = None) -> dict:
+          extracts: dict[str, dict] | None = None, inputs: dict | None = None, carried=None) -> dict:
     """The manifest of one build.
 
     listed: every region in tree order (objects with id, name, parent, bbox);
@@ -68,7 +92,9 @@ def build(listed: list, packs: dict[str, dict[str, dict]], world: dict[str, dict
     facts (kind, size, sha256, source, data); world: the same for the world;
     boundaries: the boundaries file's facts; url_of: a file's name -> its address;
     extracts: region id -> size and SHA-256 of the OpenStreetMap extract it was built from;
-    inputs: what else the tiles were built from, for `sources`.
+    inputs: what else the tiles were built from, for `sources`;
+    carried: the other continents taken over from the latest published manifest (carry.Carried),
+    listed after the build's own regions.
     """
     unlisted = sorted(set(packs) - {region.id for region in listed})
     if unlisted:
@@ -105,6 +131,10 @@ def build(listed: list, packs: dict[str, dict[str, dict]], world: dict[str, dict
     sources = {kind: merged_source(kind, facts, "the regions") for kind, facts in by_kind.items()}
     if inputs:
         sources["tiles"]["inputs"] = inputs
+    if carried is not None:
+        regions += carried.regions
+        for kind, source in carried.sources.items():
+            sources.setdefault(kind, source)
     sources["boundaries"] = {"release": boundaries_date}
     world_sources, world_files = {}, {}
     for facts in world.values():
@@ -347,3 +377,14 @@ def public_key_bytes(text: str) -> bytes:
     if len(key) != 32:
         raise ManifestError("the public key is not 32 bytes")
     return key
+
+
+def verify_signature(document: str, signature: bytes, public_key: bytes) -> None:
+    """Raises ManifestError unless `signature` is `public_key`'s Ed25519 signature over `document`."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    try:
+        Ed25519PublicKey.from_public_bytes(public_key).verify(signature, document.encode("utf-8"))
+    except (InvalidSignature, ValueError):
+        raise ManifestError("the signature is not valid for this manifest and this public key") from None
