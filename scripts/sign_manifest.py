@@ -131,10 +131,8 @@ def main() -> None:
         latest_key = None if args.rehearsal else (expected if expected is not None else public_bytes(key))
         try:
             latest = carry.latest_manifest(hub, github.fetch, public_key=latest_key)
-        except carry.NoSignedManifestError as error:
-            if not (args.rehearsal or args.allow_dropped):
-                raise
-            if not args.rehearsal and carry.has_carried_regions(parsed, tag):
+        except manifest.ManifestError as error:
+            if not (args.rehearsal or (args.allow_dropped and not carry.has_carried_regions(parsed, tag))):
                 raise
             print(f"sign_manifest: note: {error}")
             latest = None

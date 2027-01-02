@@ -249,7 +249,8 @@ Do this on the machine that holds the app's update-feed key. You need `python3` 
    not cut is in it as the latest manifest has it, or publishing it would hide that continent (a
    build carries what was latest when its `finish` ran: run that job again; `--allow-dropped` signs
    anyway, for a build that is meant to leave continents out, while still refusing unverified carried
-   regions). Then it signs
+   regions). After a change of the signing key, the first build is `carry: none` with
+   `--allow-dropped`, and the other continents are built again after it. Then it signs
    and writes `regions.json` into the current folder. When anything differs, it signs nothing and
    says what differs. It also signs nothing when the manifest has a top-level name a build does not
    write, or when the release is a test build.

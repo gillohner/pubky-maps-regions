@@ -308,6 +308,23 @@ class CompareCarriedTest(unittest.TestCase):
         self.assertEqual(len(problems), 1)
         self.assertIn(f"is not a file of release {support.TAG} of {support.REPO}", problems[0])
 
+    def test_a_region_of_the_built_continent_cannot_point_to_another_release(self):
+        berlin = next(region for region in self.document["regions"] if region["id"] == "berlin")
+        other_url = manifest.release_url(support.REPO, ASIA_TAG, "berlin.openmaptiles.pmtiles")
+        berlin["files"]["tiles"]["url"] = other_url
+        self.published[ASIA_TAG].append({
+            "id": 88,
+            "name": "berlin.openmaptiles.pmtiles",
+            "size": berlin["files"]["tiles"]["size"],
+            "state": "uploaded",
+            "digest": "sha256:" + berlin["files"]["tiles"]["sha256"],
+            "browser_download_url": other_url,
+        })
+        problems, _ = self.compare()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("berlin:", problems[0])
+        self.assertIn(f"release {ASIA_TAG}, not {support.TAG}", problems[0])
+
 
 class PublishedAssetsTest(unittest.TestCase):
     def test_only_published_releases_answer_and_each_is_asked_once(self):

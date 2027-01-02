@@ -85,7 +85,11 @@ def latest_manifest(hub, fetch: Callable[[str], bytes], public_key: bytes | None
     if stored is not None and stored != hashlib.sha256(raw).hexdigest():
         raise manifests.ManifestError(
             f"{manifests.SIGNED_NAME} of release {latest_tag} is not the file the release holds (SHA-256 differs)")
-    document, signature = manifests.open_envelope(raw.decode("utf-8"))
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise manifests.ManifestError(f"{manifests.SIGNED_NAME} of release {latest_tag} is not UTF-8: {error}") from error
+    document, signature = manifests.open_envelope(text)
     if public_key is not None:
         try:
             manifests.verify_signature(document, signature, public_key)

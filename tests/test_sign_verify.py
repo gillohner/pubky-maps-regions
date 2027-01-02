@@ -234,6 +234,55 @@ class SignVerifyTest(unittest.TestCase):
         self.assertEqual(code, 0, printed)
         self.assertIn("sign_manifest: note:", printed)
 
+    def test_broken_or_differently_signed_latest_manifest_recovery(self):
+        import hashlib
+        import test_carry
+
+        other = ed25519.Ed25519PrivateKey.generate()
+        url = manifest.release_url(support.REPO, test_carry.ASIA_TAG, manifest.SIGNED_NAME)
+
+        def make_case(kind: str, carried: bool) -> Release:
+            rel = self.asia(Release(self.document), carried=carried,
+                            signed_by=other if kind == "wrong_key" else self.key)
+            files = rel.others[test_carry.ASIA_TAG][1]
+            asset = next(item for item in files if item["name"] == manifest.SIGNED_NAME)
+            if kind in ("corrupt_json", "non_utf8"):
+                payload = b"{not json" if kind == "corrupt_json" else b"\xff\xfe"
+                rel.served[url] = payload
+                asset["size"] = len(payload)
+                asset["digest"] = "sha256:" + hashlib.sha256(payload).hexdigest()
+            elif kind == "wrong_digest":
+                asset["digest"] = "sha256:" + "0" * 64
+            return rel
+
+        for kind in ("wrong_key", "corrupt_json", "non_utf8", "wrong_digest"):
+            with self.subTest(kind=kind):
+                # Rehearsal passes even when latest is broken or differently signed.
+                code, printed = self.sign("--rehearsal", "--public-key", self.public_file,
+                                          release=make_case(kind, carried=True))
+                self.assertEqual(code, 0, printed)
+                self.out.unlink()
+
+                # carry: none (nothing carried) with --allow-dropped passes and notes the broken latest manifest.
+                code, printed = self.sign("--public-key", self.public_file, "--allow-dropped",
+                                          release=make_case(kind, carried=False))
+                self.assertEqual(code, 0, printed)
+                self.assertIn("sign_manifest: note:", printed)
+                self.out.unlink()
+
+                # --allow-dropped with a carried region still refuses.
+                code, printed = self.sign("--public-key", self.public_file, "--allow-dropped",
+                                          release=make_case(kind, carried=True))
+                self.assertNotEqual(code, 0, printed)
+                self.assertFalse(self.out.exists())
+
+                # Plain signing (without --allow-dropped or --rehearsal) refuses, whether carried or not.
+                for carried in (False, True):
+                    code, printed = self.sign("--public-key", self.public_file,
+                                              release=make_case(kind, carried=carried))
+                    self.assertNotEqual(code, 0, (kind, carried, printed))
+                    self.assertFalse(self.out.exists())
+
     def test_a_manifest_that_would_hide_the_latest_continent_is_not_signed(self):
         # Europe's build finished (carrying nothing) before Asia's release was published.
         late = self.asia(Release(self.document), carried=False)
@@ -482,6 +531,30 @@ class VerifyTest(unittest.TestCase):
             fake.assets.pop()
             code, printed = run(verify_manifest, self.unsigned, "--unsigned", "--release", support.TAG, "--repo", support.REPO)
             self.assertIn("1 checks failed", str(code))
+
+            import test_carry
+            mixed = support.built_manifest()
+            berlin = next(region for region in mixed["regions"] if region["id"] == "berlin")
+            other_url = manifest.release_url(support.REPO, test_carry.ASIA_TAG, "berlin.openmaptiles.pmtiles")
+            berlin["files"]["tiles"]["url"] = other_url
+            mixed_unsigned = self.root / "mixed.unsigned.json"
+            mixed_unsigned.write_text(manifest.serialize(mixed), encoding="utf-8")
+            fake_mixed = Release(support.built_manifest())
+            fake_mixed.others[test_carry.ASIA_TAG] = (
+                {"id": 2, "tag_name": test_carry.ASIA_TAG, "prerelease": False, "draft": False,
+                 "name": f"Region packs {test_carry.ASIA_TAG}"},
+                [{"id": 88, "name": "berlin.openmaptiles.pmtiles", "size": berlin["files"]["tiles"]["size"],
+                  "state": "uploaded", "digest": "sha256:" + berlin["files"]["tiles"]["sha256"],
+                  "browser_download_url": other_url}],
+            )
+            with contextlib.ExitStack() as mixed_stack:
+                for patch in fake_mixed.patches():
+                    mixed_stack.enter_context(patch)
+                code, printed = run(verify_manifest, mixed_unsigned, "--unsigned", "--release", support.TAG,
+                                    "--repo", support.REPO)
+            self.assertIn("1 checks failed", str(code))
+            self.assertIn("berlin:", printed)
+            self.assertIn(f"not {support.TAG}", printed)
 
 
 if __name__ == "__main__":

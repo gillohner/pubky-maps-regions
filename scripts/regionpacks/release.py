@@ -131,15 +131,21 @@ def compare(manifest: dict, assets: list[dict], repo: str, tag: str,
     (`digest`). For a file without one, the file is read from its address and hashed here.
 
     With `other` (a tag -> the files of that published release of `repo`, see published_assets), a
-    carried region's files may also be in another published release of the repository: the continents
-    carried from the latest published manifest. Boundaries, world files, and all files of one region
-    still come from one release.
+    carried continent's files may also be in another published release of the repository: the
+    continents carried from the latest published manifest. Boundaries, world files, every file of
+    any built continent (any continent with a file in `tag`), and all files of one region still come
+    from one release.
     """
     problems: list[str] = []
     notes: list[str] = []
     by_name = {asset.get("name"): asset for asset in assets}
     named: set[str] = set()
     hashed = carried = 0
+    continent_of: dict[str, str] = {}
+    for region in manifest["regions"]:
+        continent_of[region["id"]] = continent_of.get(region.get("parent"), region["id"])
+    continent_tags: dict[str, set[str]] = {}
+    region_releases: dict[str, tuple[str, set[str]]] = {}
 
     def check_entry(where: str, entry: dict, allow_other: bool, region_tags: set[str] | None = None) -> None:
         nonlocal hashed, carried
@@ -192,6 +198,20 @@ def compare(manifest: dict, assets: list[dict], repo: str, tag: str,
             check_entry(f"{region['id']} {kind}", entry, allow_other=True, region_tags=region_tags)
         if len(region_tags) > 1:
             problems.append(f"{region['id']}: its files come from different releases ({', '.join(sorted(region_tags))})")
+        if region_tags:
+            continent = continent_of[region["id"]]
+            continent_tags.setdefault(continent, set()).update(region_tags)
+            region_releases[region["id"]] = (continent, region_tags)
+
+    for continent, tags in continent_tags.items():
+        if len(tags) <= 1:
+            continue
+        if tag in tags:
+            for region_id, (owner, r_tags) in region_releases.items():
+                if owner == continent and len(r_tags) == 1 and r_tags != {tag}:
+                    problems.append(f"{region_id}: its files are in release {next(iter(r_tags))}, not {tag}")
+        else:
+            problems.append(f"{continent}: its regions come from different releases ({', '.join(sorted(tags))})")
 
     if hashed:
         notes.append(f"{hashed} files had no SHA-256 from GitHub and were downloaded and hashed")
